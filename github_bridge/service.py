@@ -18,6 +18,10 @@ MAX_NOTIFICATION_CHARS = 3500
 NOTIFICATION_SEPARATOR = "\n\n──────────\n\n"
 
 
+class _PRSummarySkipped(Exception):
+    """Single-PR content or version mismatch; do not trip global LLM cooldown."""
+
+
 class BridgeService:
     def __init__(
         self,
@@ -272,7 +276,7 @@ class BridgeService:
 
     async def _notification_batches(
         self, events: list[dict[str, Any]]
-    ) -> list[tuple[str, list[dict[str, Any]]]]:
+    ) -> list[tuple[list[str], list[dict[str, Any]]]]:
         rendered: list[tuple[str, dict[str, Any]]] = []
         for event in events:
             summary = await self.summarize_event(event)
@@ -368,24 +372,39 @@ class BridgeService:
             from .summary import clean_summary
 
             async def generate() -> str:
-                data = event
-                if event.get("kind") == "pull-request":
-                    context = await self.client.pull_request_context(event)
-                    if not isinstance(context, dict) or not any(
+                if event.get("kind") != "pull-request":
+                    return await self.summarizer(event, cfg)
+
+                async def read_pr() -> dict[str, Any]:
+                    from .github import GitHubError
+
+                    try:
+                        context = await self.client.pull_request_context(event)
+                    except GitHubError as exc:
+                        # 仅单条 PR 版本/可见性/标识不匹配时跳过本条，不触发全局模型冷却。
+                        if exc.retry_at is None and exc.status is None:
+                            raise _PRSummarySkipped() from None
+                        raise
+                    files = context.get("files") if isinstance(context, dict) else None
+                    if not isinstance(files, list) or not any(
                         isinstance(item, dict)
                         and isinstance(item.get("patch"), str)
                         and item["patch"].strip()
-                        for item in context.get("files", [])
+                        for item in files
                     ):
-                        raise ValueError("PR 未提供可分析的代码差异")
-                    # 差异仅用于本次模型请求；不修改队列正文或持久化代码。
-                    data = {**event, "pull_request_context": context}
-                return await self.summarizer(data, cfg)
+                        raise _PRSummarySkipped("PR 未提供可分析的代码差异")
+                    # 仅在模型请求读取时获取差异，不修改事件或持久化代码。
+                    return context
+
+                return await self.summarizer(event, cfg, read_pr=read_pr)
 
             text = await asyncio.wait_for(generate(), timeout=cfg.ai_summary_timeout)
             if not isinstance(text, str):
                 raise ValueError("模型未返回文本摘要")
             text = clean_summary(text, cfg.github_token)
+        except _PRSummarySkipped:
+            self.store.save_summary(event["id"], "", "failed")
+            return ""
         except Exception:
             # 模型故障不影响原始通知；不回显供应商异常，防止其中包含请求和凭据。
             self.summary_warning = (
@@ -426,6 +445,20 @@ class BridgeService:
             )
             if subject == title.rstrip("\r") or truncated_subject:
                 body = details.lstrip("\r\n")
+        if event["kind"] == "pull-request":
+            if summary:
+                body = ""
+            else:
+                # 兼容旧队列：隐藏采集器生成的技术字段，保留 PR 描述。
+                body = re.sub(
+                    r"\Ahead SHA: [0-9a-f]{40,64}\r?\n"
+                    r"base SHA: [0-9a-f]{40,64}\r?\n"
+                    r"状态: (?:open|closed)；草稿: (?:True|False)\r?\n?",
+                    "",
+                    body,
+                )
+        elif event["kind"] == "metadata" and summary:
+            body = ""
         lines = [f"[GitHub · {label}]", event["repo"], title[:200]]
         if body.strip():
             lines.append(body[:1400])
