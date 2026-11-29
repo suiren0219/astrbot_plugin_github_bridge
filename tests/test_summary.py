@@ -1,15 +1,18 @@
 import asyncio
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import patch as mock_patch
 from urllib.parse import urlsplit
 
-from github_bridge.github import GitHubClient
+from github_bridge.github import GitHubClient, GitHubError
 from github_bridge.models import Event, Observation
 from github_bridge.service import BridgeService
 from github_bridge.settings import Settings, SettingsStore
@@ -47,7 +50,60 @@ def pull_context():
     }
 
 
+@contextmanager
+def astrbot_tool_stubs():
+    """Mirror only the SDK data containers used by the background adapter."""
+    modules = {
+        name: ModuleType(name)
+        for name in (
+            "astrbot.core.agent.message",
+            "astrbot.core.agent.tool",
+            "astrbot.core.provider.entities",
+        )
+    }
+    message = modules["astrbot.core.agent.message"]
+    for name in (
+        "AssistantMessageSegment",
+        "TextPart",
+        "ThinkPart",
+        "ToolCallMessageSegment",
+    ):
+        setattr(message, name, SimpleNamespace)
+    modules["astrbot.core.agent.tool"].FunctionTool = SimpleNamespace
+    modules["astrbot.core.agent.tool"].ToolSet = SimpleNamespace
+    modules["astrbot.core.provider.entities"].ToolCallsResult = SimpleNamespace
+    with mock_patch.dict(sys.modules, modules):
+        yield
+
+
+def tool_response(**changes):
+    result = SimpleNamespace(
+        completion_text="",
+        tools_call_name=["read_target_pr"],
+        tools_call_args=[{}],
+        tools_call_ids=["call-pr"],
+        reasoning_content="需要读取目标 PR。",
+        reasoning_signature="reasoning-signature",
+    )
+    result.__dict__.update(changes)
+    result.to_openai_tool_calls_model = lambda: [
+        {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+            "extra_content": {"provider_signature": "tool-signature"},
+        }
+        for name, args, call_id in zip(
+            result.tools_call_name, result.tools_call_args, result.tools_call_ids
+        )
+    ]
+    return result
+
+
 class SummaryAdapterTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(astrbot_tool_stubs())
+
     async def test_explicit_provider_and_plain_text_request(self):
         context = SimpleNamespace(
             llm_generate=AsyncMock(
@@ -112,36 +168,227 @@ class SummaryAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(prompt), 4500)
         self.assertIsInstance(json.loads(prompt.split("\n", 1)[1]), dict)
 
-    async def test_pr_model_receives_url_and_real_patch_with_analysis_instructions(
-        self,
-    ):
-        context = SimpleNamespace(
-            llm_generate=AsyncMock(
-                return_value=SimpleNamespace(completion_text="导入逻辑增加空值处理。")
-            ),
-        )
+    async def test_pr_receives_link_then_reads_patch_before_summary(self):
         source = pull_context()
-        event = {
-            "kind": "pull-request",
-            "title": "更新代码 PR #7",
-            "body": "补充错误处理",
-            "url": source["url"],
-            "pull_request_context": source,
-        }
+        read_pr = AsyncMock(return_value=source)
+        response = tool_response()
+        context = SimpleNamespace(llm_generate=AsyncMock())
+
+        async def generate(**kwargs):
+            if "tools" in kwargs:
+                read_pr.assert_not_awaited()
+                self.assertEqual(
+                    kwargs["prompt"], f"请读取并总结这个 PR：\n{source['url']}"
+                )
+                self.assertNotIn("补充错误处理", kwargs["prompt"])
+                self.assertNotIn("files", kwargs["prompt"])
+                self.assertEqual(kwargs["tool_choice"], "required")
+                self.assertEqual(len(kwargs["tools"].tools), 1)
+                tool = kwargs["tools"].tools[0]
+                self.assertEqual(tool.name, "read_target_pr")
+                self.assertFalse(tool.parameters["additionalProperties"])
+                return response
+            read_pr.assert_awaited_once()
+            tool_result = kwargs["tool_calls_result"]
+            assistant = tool_result.tool_calls_info
+            self.assertEqual(assistant.tool_calls[0]["id"], "call-pr")
+            self.assertEqual(
+                assistant.tool_calls[0]["extra_content"]["provider_signature"],
+                "tool-signature",
+            )
+            self.assertEqual(assistant.content[0].encrypted, "reasoning-signature")
+            message = tool_result.tool_calls_result[0]
+            self.assertEqual(message.tool_call_id, "call-pr")
+            payload = json.loads(message.content.split("\n", 1)[1])["pull_request"]
+            self.assertEqual(payload["files"][0]["patch"], source["files"][0]["patch"])
+            self.assertEqual(payload["scope"], "当前PR累计差异")
+            self.assertIn("潜在问题", kwargs["system_prompt"])
+            return SimpleNamespace(completion_text="导入逻辑增加空值处理。")
+
+        context.llm_generate.side_effect = generate
         result = await AstrBotSummarizer(context)(
-            event, Settings(ai_summary_provider_id="chosen-model")
+            {
+                "kind": "pull-request",
+                "repo": "test-owner/demo",
+                "title": "更新代码 PR #7",
+                "body": "补充错误处理",
+                "url": source["url"],
+            },
+            Settings(github_owner="test-owner", ai_summary_provider_id="chosen-model"),
+            read_pr=read_pr,
         )
         self.assertEqual(result, "导入逻辑增加空值处理。")
-        kwargs = context.llm_generate.call_args.kwargs
-        payload = json.loads(kwargs["prompt"].split("\n", 1)[1])
-        self.assertEqual(payload["url"], source["url"])
-        self.assertEqual(
-            payload["pull_request"]["files"][0]["patch"], source["files"][0]["patch"]
+        self.assertEqual(context.llm_generate.await_count, 2)
+
+    async def test_pr_rejects_skipped_unknown_duplicate_or_malformed_tool_calls(self):
+        for changes in (
+            {"tools_call_name": [], "completion_text": "没有读取就猜测"},
+            {"tools_call_name": ["other_tool"]},
+            {"tools_call_args": [{"url": "https://evil.example"}]},
+            {"tools_call_args": [None]},
+            {"tools_call_ids": []},
+            {"tools_call_ids": [""]},
+            {
+                "tools_call_name": ["read_target_pr", "read_target_pr"],
+                "tools_call_args": [{}, {}],
+                "tools_call_ids": ["call-1", "call-2"],
+            },
+        ):
+            with self.subTest(changes=changes):
+                context = SimpleNamespace(
+                    llm_generate=AsyncMock(return_value=tool_response(**changes))
+                )
+                read_pr = AsyncMock(return_value=pull_context())
+                with self.assertRaises(ValueError):
+                    await AstrBotSummarizer(context)(
+                        {
+                            "kind": "pull-request",
+                            "repo": "test-owner/demo",
+                            "url": pull_context()["url"],
+                        },
+                        Settings(
+                            github_owner="test-owner", ai_summary_provider_id="model"
+                        ),
+                        read_pr=read_pr,
+                    )
+                read_pr.assert_not_awaited()
+                context.llm_generate.assert_awaited_once()
+
+    async def test_pr_rejects_unbound_urls_before_model_or_reader(self):
+        for repo, url in (
+            ("test-owner/demo", "https://evil.example/test-owner/demo/pull/7"),
+            ("test-owner/demo", "https://github.com/test-owner/other/pull/7"),
+            ("other/demo", "https://github.com/other/demo/pull/7"),
+            ("test-owner/demo", pull_context()["url"] + "?token=secret"),
+            ("test-owner/excluded", "https://github.com/test-owner/excluded/pull/7"),
+            ("test-owner/..", "https://github.com/test-owner/../pull/7"),
+            ("test-owner/.", "https://github.com/test-owner/./pull/7"),
+        ):
+            with self.subTest(repo=repo, url=url):
+                context = SimpleNamespace(llm_generate=AsyncMock())
+                read_pr = AsyncMock()
+                with self.assertRaises(ValueError):
+                    await AstrBotSummarizer(context)(
+                        {"kind": "pull-request", "repo": repo, "url": url},
+                        Settings(
+                            github_owner="test-owner",
+                            excluded_repositories="excluded",
+                            ai_summary_provider_id="model",
+                        ),
+                        read_pr=read_pr,
+                    )
+                context.llm_generate.assert_not_awaited()
+                read_pr.assert_not_awaited()
+
+    async def test_pr_read_failure_does_not_request_final_summary(self):
+        context = SimpleNamespace(llm_generate=AsyncMock(return_value=tool_response()))
+        read_pr = AsyncMock(side_effect=RuntimeError("version changed"))
+        with self.assertRaisesRegex(RuntimeError, "version changed"):
+            await AstrBotSummarizer(context)(
+                {
+                    "kind": "pull-request",
+                    "repo": "test-owner/demo",
+                    "url": pull_context()["url"],
+                },
+                Settings(github_owner="test-owner", ai_summary_provider_id="model"),
+                read_pr=read_pr,
+            )
+        context.llm_generate.assert_awaited_once()
+
+    async def test_pr_refuses_additional_tool_round_and_supports_legacy_converter(self):
+        response = tool_response()
+        response.to_openai_to_calls_model = response.to_openai_tool_calls_model
+        del response.to_openai_tool_calls_model
+        context = SimpleNamespace(
+            llm_generate=AsyncMock(side_effect=[response, tool_response()])
         )
-        self.assertEqual(payload["pull_request"]["scope"], "当前PR累计差异")
-        self.assertIn("潜在问题", kwargs["system_prompt"])
-        self.assertIn("累计 PR 差异不能冒充本次推送的增量", kwargs["system_prompt"])
-        self.assertNotIn("func_tool", kwargs)
+        read_pr = AsyncMock(return_value=pull_context())
+        with self.assertRaisesRegex(ValueError, "最终 PR 总结"):
+            await AstrBotSummarizer(context)(
+                {
+                    "kind": "pull-request",
+                    "repo": "test-owner/demo",
+                    "url": pull_context()["url"],
+                },
+                Settings(github_owner="test-owner", ai_summary_provider_id="model"),
+                read_pr=read_pr,
+            )
+        self.assertEqual(context.llm_generate.await_count, 2)
+        read_pr.assert_awaited_once()
+
+    async def test_pr_omits_empty_think_part_for_non_reasoning_models(self):
+        first = tool_response(reasoning_content="", reasoning_signature=None)
+        captured = {}
+
+        async def generate(**kwargs):
+            if "tools" in kwargs:
+                return first
+            captured["assistant"] = kwargs["tool_calls_result"].tool_calls_info
+            return SimpleNamespace(completion_text="增加空值判断。")
+
+        context = SimpleNamespace(llm_generate=AsyncMock(side_effect=generate))
+        result = await AstrBotSummarizer(context)(
+            {
+                "kind": "pull-request",
+                "repo": "test-owner/demo",
+                "url": pull_context()["url"],
+            },
+            Settings(github_owner="test-owner", ai_summary_provider_id="model"),
+            read_pr=AsyncMock(return_value=pull_context()),
+        )
+        self.assertEqual(result, "增加空值判断。")
+        self.assertIsNone(captured["assistant"].content)
+
+    async def test_pr_rejects_mismatched_reader_url_and_tampered_converted_tool_calls(
+        self,
+    ):
+        event = {
+            "kind": "pull-request",
+            "repo": "test-owner/demo",
+            "url": pull_context()["url"],
+        }
+        settings = Settings(github_owner="test-owner", ai_summary_provider_id="model")
+
+        for bad_source in (
+            None,
+            {**pull_context(), "url": "https://github.com/test-owner/demo/pull/999"},
+        ):
+            with self.subTest(bad_source=bad_source):
+                context = SimpleNamespace(
+                    llm_generate=AsyncMock(return_value=tool_response())
+                )
+                with self.assertRaisesRegex(ValueError, "目标链接不一致"):
+                    await AstrBotSummarizer(context)(
+                        event, settings, read_pr=AsyncMock(return_value=bad_source)
+                    )
+                context.llm_generate.assert_awaited_once()
+
+        for bad_converted in (
+            [],
+            [
+                {
+                    "id": "wrong-id",
+                    "type": "function",
+                    "function": {"name": "read_target_pr", "arguments": "{}"},
+                }
+            ],
+            [
+                {
+                    "id": "call-pr",
+                    "type": "function",
+                    "function": {"name": "other_tool", "arguments": "{}"},
+                }
+            ],
+        ):
+            with self.subTest(bad_converted=bad_converted):
+                resp = tool_response()
+                resp.to_openai_tool_calls_model = lambda bc=bad_converted: bc
+                context = SimpleNamespace(llm_generate=AsyncMock(return_value=resp))
+                with self.assertRaises(ValueError):
+                    await AstrBotSummarizer(context)(
+                        event, settings, read_pr=AsyncMock(return_value=pull_context())
+                    )
+                context.llm_generate.assert_awaited_once()
 
     def test_pr_prompt_whitelists_and_bounds_code_without_exposing_credentials(self):
         source = pull_context()
@@ -249,6 +496,7 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
             temp.cleanup()
 
     async def asyncSetUp(self):
+        self.enterContext(astrbot_tool_stubs())
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.settings = SettingsStore(
@@ -262,7 +510,13 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         )
         self.store = Store(self.root / "bridge.sqlite3")
         self.sender = AsyncMock()
-        self.summarizer = AsyncMock(return_value="本次更新修复了数据导入校验。")
+
+        async def summarize(event, settings, *, read_pr=None):
+            if read_pr is not None:
+                await read_pr()
+            return "本次更新修复了数据导入校验。"
+
+        self.summarizer = AsyncMock(side_effect=summarize)
         self.service = BridgeService(
             self.settings,
             self.store,
@@ -344,9 +598,12 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.service.client = client
         context = SimpleNamespace(
             llm_generate=AsyncMock(
-                return_value=SimpleNamespace(
-                    completion_text="解析器调用发生替换；仅分析可见的累计差异。"
-                )
+                side_effect=[
+                    tool_response(),
+                    SimpleNamespace(
+                        completion_text="解析器调用发生替换；仅分析可见的累计差异。"
+                    ),
+                ]
             ),
             get_current_chat_provider_id=AsyncMock(return_value="test-model"),
         )
@@ -358,8 +615,13 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         detail["head"] = {"sha": "c" * 40}
         detail["body"] = "替换解析器调用"
         self.assertEqual(await self.service.check(), {"queued": 1, "sent": 1})
+        initial, final = [call.kwargs for call in context.llm_generate.call_args_list]
+        self.assertEqual(
+            initial["prompt"],
+            "请读取并总结这个 PR：\nhttps://github.com/test-owner/demo/pull/1",
+        )
         payload = json.loads(
-            context.llm_generate.call_args.kwargs["prompt"].split("\n", 1)[1]
+            final["tool_calls_result"].tool_calls_result[0].content.split("\n", 1)[1]
         )
         self.assertEqual(payload["pull_request"]["files"][0]["patch"], patch)
         self.assertEqual(payload["pull_request"]["head_sha"], "c" * 40)
@@ -369,7 +631,7 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(message.endswith("https://github.com/test-owner/demo/pull/1"))
         self.assertNotIn("new_parser", "\n".join(self.store.db.iterdump()))
         self.assertEqual(await self.service.check(), {"queued": 0, "sent": 0})
-        context.llm_generate.assert_awaited_once()
+        self.assertEqual(context.llm_generate.await_count, 2)
         self.sender.assert_awaited_once()
 
     async def test_pr_diff_is_ephemeral_and_retry_reuses_summary_after_reopen(self):
@@ -380,11 +642,9 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.sender.side_effect = RuntimeError("QQ offline")
         await self.service.check()
         data = self.summarizer.call_args.args[0]
-        self.assertEqual(
-            data["pull_request_context"]["files"][0]["patch"],
-            source["files"][0]["patch"],
-        )
-        self.assertNotIn("pull_request_context", fetch.call_args.args[0])
+        self.assertNotIn("pull_request_context", data)
+        self.assertTrue(callable(self.summarizer.call_args.kwargs["read_pr"]))
+        fetch.assert_awaited_once_with(data)
         message = self.sender.call_args.args[1]
         self.assertIn("[GitHub · PR 更新]", message)
         self.assertTrue(message.endswith(source["url"]))
@@ -401,6 +661,66 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.summarizer.assert_awaited_once()
         self.assertTrue(self.sender.call_args.args[1].endswith(source["url"]))
         self.assertEqual(self.store.events("test-owner")[0]["status"], "sent")
+
+    async def test_two_pr_links_are_read_separately_and_sent_in_one_cached_batch(self):
+        for number in (7, 8):
+            event_id = self.enqueue(f"pr-{number}", kind="pull-request")
+            with self.store.db:
+                self.store.db.execute(
+                    "UPDATE events SET url=?, body=? WHERE id=?",
+                    (
+                        f"https://github.com/test-owner/demo/pull/{number}",
+                        f"head SHA: {'a' * 40}\nbase SHA: {'b' * 40}\n"
+                        "状态: open；草稿: False\n" + "长描述" * 400,
+                        event_id,
+                    ),
+                )
+        reads = []
+
+        async def read(event):
+            number = int(event["url"].rsplit("/", 1)[1])
+            reads.append(number)
+            return {**pull_context(), "url": event["url"], "number": number}
+
+        self.service.client.pull_request_context = AsyncMock(side_effect=read)
+
+        async def generate(**kwargs):
+            number = int(kwargs["prompt"].rsplit("/", 1)[1])
+            if "tools" in kwargs:
+                self.assertNotIn(number, reads)
+                return tool_response(tools_call_ids=[f"call-{number}"])
+            self.assertEqual(reads[-1], number)
+            message = kwargs["tool_calls_result"].tool_calls_result[0]
+            self.assertEqual(message.tool_call_id, f"call-{number}")
+            payload = json.loads(message.content.split("\n", 1)[1])["pull_request"]
+            self.assertEqual(payload["number"], str(number))
+            self.assertEqual(payload["url"], kwargs["prompt"].split("\n", 1)[1])
+            return SimpleNamespace(completion_text=f"PR {number} 增加空值处理。")
+
+        context = SimpleNamespace(
+            llm_generate=AsyncMock(side_effect=generate),
+            get_current_chat_provider_id=AsyncMock(return_value="test-model"),
+        )
+        self.service.summarizer = AstrBotSummarizer(context)
+        self.sender.side_effect = RuntimeError("QQ offline")
+        await self.service.check()
+        self.assertEqual(reads, [7, 8])
+        self.assertEqual(context.llm_generate.await_count, 4)
+        self.sender.assert_awaited_once()
+        message = self.sender.call_args.args[1]
+        self.assertIn("PR 7 增加空值处理", message)
+        self.assertIn("PR 8 增加空值处理", message)
+        self.assertIn("──────────", message)
+        self.assertNotIn("长描述", message)
+        self.assertNotIn("SHA", message)
+        self.assertLess(message.index("/pull/7"), message.index("/pull/8"))
+        self.assertNotIn("if value is None", "\n".join(self.store.db.iterdump()))
+        self.store.retry("test-owner", self.settings.value.target_umo)
+        self.sender.side_effect = None
+        self.assertEqual(await self.service.check(), {"queued": 0, "sent": 2})
+        self.assertEqual(context.llm_generate.await_count, 4)
+        self.assertEqual(reads, [7, 8])
+        self.assertEqual(self.sender.call_args.args[1], message)
 
     async def test_pr_disabled_private_and_cooldown_skip_diff_fetch(self):
         event_id = self.enqueue(kind="pull-request")
@@ -452,7 +772,84 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("provider-secret", str(self.service.status()))
                 self.assertEqual(self.store.summary(event_id)["state"], "failed")
                 self.assertEqual(self.store.events("test-owner")[0]["status"], "sent")
-        self.summarizer.assert_not_awaited()
+        self.assertEqual(self.summarizer.await_count, 3)
+
+    async def test_single_pr_skip_does_not_cooldown_later_events_in_same_merged_batch(
+        self,
+    ):
+        stale_id = self.enqueue("pr-7-stale", kind="pull-request")
+        fresh_id = self.enqueue("pr-7-fresh", kind="pull-request")
+        with self.store.db:
+            self.store.db.execute(
+                "UPDATE events SET title=?, body=? WHERE id=?",
+                (
+                    "新建 PR #7 修复导入",
+                    f"head SHA: {'a' * 40}\nbase SHA: {'b' * 40}\n"
+                    "状态: open；草稿: False\n初始描述",
+                    stale_id,
+                ),
+            )
+            self.store.db.execute(
+                "UPDATE events SET title=?, body=? WHERE id=?",
+                (
+                    "更新代码 PR #7 修复导入",
+                    f"head SHA: {'c' * 40}\nbase SHA: {'b' * 40}\n"
+                    "状态: open；草稿: False\n更新后的长描述",
+                    fresh_id,
+                ),
+            )
+
+        async def read(event):
+            if event["id"] == stale_id:
+                raise GitHubError("PR head/base SHA 已变化，取消旧版本代码分析")
+            return pull_context()
+
+        self.service.client.pull_request_context = AsyncMock(side_effect=read)
+        result = await self.service.check()
+        self.assertEqual(result, {"queued": 0, "sent": 2})
+        self.sender.assert_awaited_once()
+        message = self.sender.call_args.args[1]
+        self.assertIn("新建 PR #7 修复导入", message)
+        self.assertIn("初始描述", message)
+        self.assertNotIn("head SHA", message)
+        self.assertIn("更新代码 PR #7 修复导入", message)
+        self.assertIn("AI 总结：本次更新修复了数据导入校验。", message)
+        self.assertNotIn("更新后的长描述", message)
+        self.assertIn("──────────", message)
+        self.assertEqual(self.service.summary_warning, "")
+        self.assertEqual(self.service._summary_cooldown, 0.0)
+        self.assertEqual(self.store.summary(stale_id)["state"], "failed")
+        self.assertEqual(self.store.summary(fresh_id)["state"], "ready")
+
+    async def test_binary_only_pr_skip_does_not_block_next_pr_summary(self):
+        binary_id = self.enqueue("pr-binary", kind="pull-request")
+        code_id = self.enqueue("pr-code", kind="pull-request")
+
+        async def read(event):
+            if event["id"] == binary_id:
+                return {"files": [{"filename": "icon.png", "patch": ""}]}
+            return pull_context()
+
+        self.service.client.pull_request_context = AsyncMock(side_effect=read)
+        await self.service.check()
+        self.sender.assert_awaited_once()
+        self.assertEqual(self.store.summary(binary_id)["state"], "failed")
+        self.assertEqual(self.store.summary(code_id)["state"], "ready")
+        self.assertEqual(self.service.summary_warning, "")
+
+    async def test_github_outage_during_pr_read_still_trips_summary_cooldown(self):
+        self.enqueue("pr-outage-1", kind="pull-request")
+        self.enqueue("pr-outage-2", kind="pull-request")
+        self.service.client.pull_request_context = AsyncMock(
+            side_effect=GitHubError(
+                "GitHub 服务暂时不可用", retry_at=9999999999.0, status=503
+            )
+        )
+        await self.service.check()
+        self.summarizer.assert_awaited_once()
+        self.sender.assert_awaited_once()
+        self.assertTrue(self.service.summary_warning)
+        self.assertGreater(self.service._summary_cooldown, 0.0)
 
     async def test_pr_context_timeout_is_cancelled_and_original_is_sent(self):
         self.enqueue(kind="pull-request")
@@ -468,7 +865,7 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.settings.value.ai_summary_timeout = 0.01
         await self.service.check()
         self.assertTrue(cancelled.is_set())
-        self.summarizer.assert_not_awaited()
+        self.summarizer.assert_awaited_once()
         self.assertTrue(self.sender.call_args.args[1].endswith("/pull/7"))
         self.assertEqual(self.store.counts("test-owner")["sent"], 1)
 
