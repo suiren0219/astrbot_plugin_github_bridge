@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import tempfile
@@ -67,12 +68,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             [sys.executable, "tools/preview.py", "--help"],
             cwd=root,
             capture_output=True,
-            text=True,
             timeout=10,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--port PORT", result.stdout)
+        self.assertIn(b"--port PORT", result.stdout)
 
     def test_service_uses_astrbot_api_logger(self):
         import github_bridge.service as service_module
@@ -106,6 +106,101 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.service.close()
         self.temp.cleanup()
+
+    async def test_takeover_during_observation_preserves_new_snapshot_and_outbox(self):
+        cfg = self.settings.value
+        other = Store(self.root / "bridge.sqlite3")
+        try:
+
+            async def takeover(repo, previous):
+                with other.db:
+                    other.db.execute("UPDATE leases SET expires=0")
+                self.assertTrue(other.acquire("new-poller"))
+                other.record(
+                    cfg.identity, cfg.target_umo, repo, Observation({"head": "new"})
+                )
+                event = Event("stale", repo["full_name"], "commit", "old", "", "", "")
+                return Observation({"head": "old"}, [event])
+
+            self.service.client.observe = takeover
+            with self.assertRaisesRegex(RuntimeError, "轮询锁"):
+                await self.service.check()
+            self.assertFalse(self.service.running)
+            self.assertEqual(other.snapshot(cfg.identity, 1), {"head": "new"})
+            self.assertEqual(other.events(cfg.identity), [])
+            self.assertEqual(other.repositories(cfg.identity)[0]["error"], "")
+            self.assertIsNone(other.meta("last_check"))
+            self.assertFalse(self.store.acquire("third-poller"))
+            self.assertEqual(self.sent, [])
+        finally:
+            other.close()
+
+    async def test_takeover_during_split_send_stops_remaining_parts(self):
+        cfg = self.settings.value
+        await self.service.check()
+        other = Store(self.root / "bridge.sqlite3")
+        try:
+
+            async def take_over_after_first_part(target, text):
+                self.sent.append((target, text))
+                with other.db:
+                    other.db.execute("UPDATE leases SET expires=0")
+                self.assertTrue(other.acquire("new-poller"))
+                other.recover_interrupted()
+
+            self.service.sender = take_over_after_first_part
+            self.service.format_event = lambda event, summary: "a" * 8000
+            with self.assertRaisesRegex(RuntimeError, "轮询锁"):
+                await self.service.check()
+            self.assertEqual(len(self.sent), 1)
+            failed = other.events(cfg.identity, "failed")
+            self.assertEqual(len(failed), 1)
+            self.assertTrue(failed[0]["manual_retry"])
+            self.assertEqual(other.queue(cfg.identity, cfg.target_umo, 5), [])
+        finally:
+            other.close()
+
+    async def test_heartbeat_failure_cancels_waiting_observation(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def observe(repo, previous):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def lose_lock(ttl):
+            await started.wait()
+            raise RuntimeError("轮询锁续租失败")
+
+        self.service.client.observe = observe
+        self.service._heartbeat = lose_lock
+        with self.assertRaisesRegex(RuntimeError, "轮询锁续租失败"):
+            await asyncio.wait_for(self.service.check(), timeout=2)
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(self.service.running)
+        self.assertTrue(self.store.acquire("replacement"))
+        self.assertEqual(self.sent, [])
+
+    async def test_cancelled_round_does_not_stop_monitor(self):
+        cancelled = asyncio.Event()
+        resumed = asyncio.Event()
+
+        async def check():
+            if not cancelled.is_set():
+                cancelled.set()
+                raise asyncio.CancelledError
+            resumed.set()
+            return {"queued": 0, "sent": 0}
+
+        self.service.check = check
+        await self.service.start()
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        self.service.request_check()
+        await asyncio.wait_for(resumed.wait(), timeout=2)
+        self.assertFalse(self.service._task.done())
 
     async def test_first_run_silent_then_send_only_once(self):
         await self.service.check()
@@ -241,6 +336,14 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service.client.list_repositories.assert_not_awaited()
         self.assertEqual(result["sent"], 1)
 
+    async def test_cooldown_prevents_new_issue_request(self):
+        self.service.cooldown_until = time.time() + 60
+        self.service.client_factory = lambda _: self.fail(
+            "退避期间创建了 GitHub 客户端"
+        )
+        with self.assertRaisesRegex(ValueError, "退避"):
+            await self.service.create_issue("demo-app", "title", "body")
+
     async def test_issue_write_is_allowlisted(self):
         with self.assertRaises(ValueError):
             await self.service.create_issue("someone/demo-app", "title", "body")
@@ -274,6 +377,19 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.service.close()
         self.temp.cleanup()
+
+    async def test_preview_serves_dashboard_modules(self):
+        self.panel.view_dir = (
+            Path(__file__).resolve().parents[1] / "views" / "dashboard"
+        )
+        for name in ("app.js", "issues.js", "import_files.js", "style.css"):
+            with self.subTest(name=name):
+                response = await self.client.get(f"/view/{name}")
+                self.assertEqual(response.status, 200)
+                self.assertEqual(
+                    await response.read(), (self.panel.view_dir / name).read_bytes()
+                )
+                self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
 
     async def test_dashboard_status_and_token_write_only(self):
         response = await self.client.get("/api/status")

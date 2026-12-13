@@ -8,6 +8,25 @@ from tools import package
 
 
 class PackageTests(unittest.TestCase):
+    def test_package_includes_production_dashboard_and_runtime(self):
+        required = {
+            "main.py",
+            "metadata.yaml",
+            "_conf_schema.json",
+            "requirements.txt",
+            ".astrbot-plugin/i18n/zh-CN.json",
+            "github_bridge/__init__.py",
+            "github_bridge/service.py",
+            "github_bridge/panel.py",
+            "views/dashboard/index.html",
+            "views/dashboard/style.css",
+            "views/dashboard/app.js",
+            "views/dashboard/issues.js",
+            "views/dashboard/import_files.js",
+        }
+        paths = {path.relative_to(package.ROOT).as_posix() for path in package.files()}
+        self.assertFalse(required - paths, sorted(required - paths))
+
     def test_archive_keeps_runtime_views_and_excludes_local_secrets(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "plugin"
@@ -46,3 +65,18 @@ class PackageTests(unittest.TestCase):
             with zipfile.ZipFile(archive) as result:
                 self.assertIsNone(result.testzip())
                 self.assertEqual(set(result.namelist()), runtime)
+
+    def test_archive_excludes_local_scan_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "plugin"
+            root.mkdir()
+            (root / ".mimosa" / "reports").mkdir(parents=True)
+            (root / ".mimosa" / "reports" / "scan.json").write_text(
+                "local scan output", encoding="utf-8"
+            )
+            (root / "main.py").write_text("# runtime", encoding="utf-8")
+            archive = Path(temp) / "plugin.zip"
+            with patch.object(package, "ROOT", root):
+                package.build(archive)
+            with zipfile.ZipFile(archive) as result:
+                self.assertEqual(result.namelist(), ["main.py"])

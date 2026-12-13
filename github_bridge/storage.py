@@ -4,14 +4,21 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from .models import Event, Observation
 
 
+class LeaseLost(RuntimeError):
+    """轮询已失去写入权，不能作为单个仓库的采集错误处理。"""
+
+
 class Store:
     def __init__(self, path: Path):
+        self._poll_holder: str | None = None
+        self._closed = False
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=15)
         os.chmod(path, 0o600)
@@ -49,7 +56,27 @@ class Store:
         self.db.commit()
 
     def close(self) -> None:
-        self.db.close()
+        if not self._closed:
+            self.db.close()
+            self._closed = True
+
+    def check_lease(self) -> None:
+        row = self.db.execute(
+            "SELECT 1 FROM leases WHERE name='poll' AND holder=? AND expires>?",
+            (self._poll_holder, time.time()),
+        ).fetchone()
+        if not row:
+            raise LeaseLost("轮询锁已丢失，停止本轮检查")
+
+    @contextmanager
+    def _poll_write(self):
+        # 先取得 SQLite 写锁，避免在校验和写入之间被其他实例接管。
+        # 独立导入和预览可在没有轮询任务时直接使用 Store。
+        with self.db:
+            if self._poll_holder is not None:
+                self.db.execute("BEGIN IMMEDIATE")
+                self.check_lease()
+            yield
 
     def meta(self, key: str, default: Any = None) -> Any:
         row = self.db.execute(
@@ -58,38 +85,53 @@ class Store:
         return json.loads(row[0]) if row else default
 
     def set_meta(self, key: str, value: Any) -> None:
-        with self.db:
+        with self._poll_write():
             self.db.execute(
                 "INSERT OR REPLACE INTO metadata VALUES(?,?)",
                 (key, json.dumps(value, ensure_ascii=False)),
             )
 
     def acquire(self, holder: str, ttl: int = 180) -> bool:
-        now = time.time()
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO leases VALUES('poll',NULL,0)")
+            now = time.time()
             changed = self.db.execute(
-                "UPDATE leases SET holder=?,expires=? WHERE name='poll' AND (expires<? OR holder=?)",
+                "UPDATE leases SET holder=?,expires=? WHERE name='poll' AND (expires<=? OR holder=?)",
                 (holder, now + ttl, now, holder),
             ).rowcount
+        if changed:
+            self._poll_holder = holder
         return bool(changed)
+
+    def renew(self, holder: str, ttl: int) -> None:
+        # 续租不能重新领取已过期或已释放的锁。
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if not self.db.execute(
+                "UPDATE leases SET expires=? WHERE name='poll' AND holder=? AND expires>?",
+                (now + ttl, holder, now),
+            ).rowcount:
+                raise LeaseLost("轮询锁已丢失，停止本轮检查")
 
     def release(self, holder: str) -> None:
         with self.db:
             self.db.execute(
                 "DELETE FROM leases WHERE name='poll' AND holder=?", (holder,)
             )
+        if self._poll_holder == holder:
+            self._poll_holder = None
 
     def recover_interrupted(self) -> int:
         # 上次在发送与记账之间退出时，无法确认 QQ 是否收到；由管理员手动处理，避免自动重复发。
-        with self.db:
+        with self._poll_write():
             return self.db.execute(
                 "UPDATE events SET status='failed',manual_retry=1,last_error=? WHERE status='sending'",
                 ("上次发送被中断，送达状态未知。请核对私聊后手动重试。",),
             ).rowcount
 
     def discover(self, owner: str, repos: list[dict[str, Any]]) -> None:
-        with self.db:
+        with self._poll_write():
             self.db.execute("UPDATE repositories SET active=0 WHERE owner=?", (owner,))
             for repo in repos:
                 self.db.execute(
@@ -161,15 +203,26 @@ class Store:
         self, owner: str, target: str, repo: dict[str, Any], observation: Observation
     ) -> int:
         count = 0
-        with self.db:
-            for event in observation.events:
-                private = repo.get("private")
-                count += self._enqueue(
-                    owner,
-                    target,
-                    event,
-                    private=private if type(private) is bool else None,
+        listed = repo.get("private")
+        observed = observation.snapshot.get("private", listed)
+        # 仅列表和详情都明确公开时，才允许新事件和已有队列使用公开摘要。
+        private = None
+        if listed is True or observed is True:
+            private = True
+        elif listed is False and observed is False:
+            private = False
+        with self._poll_write():
+            if private is not listed:
+                self.db.execute(
+                    "UPDATE repositories SET payload=? WHERE owner=? AND id=?",
+                    (
+                        json.dumps({**repo, "private": private}, ensure_ascii=False),
+                        owner,
+                        str(repo["id"]),
+                    ),
                 )
+            for event in observation.events:
+                count += self._enqueue(owner, target, event, private=private)
             self.db.execute(
                 """
                 UPDATE repositories SET snapshot=?,last_check=?,error='' WHERE owner=? AND id=?
@@ -193,7 +246,7 @@ class Store:
             )
 
     def record_error(self, owner: str, repo_id: Any, error: str) -> None:
-        with self.db:
+        with self._poll_write():
             self.db.execute(
                 "UPDATE repositories SET error=? WHERE owner=? AND id=?",
                 (error[:500], owner, str(repo_id)),
@@ -246,7 +299,7 @@ class Store:
         return dict(row) if row else None
 
     def save_summary(self, event_id: int, text: str, state: str) -> None:
-        with self.db:
+        with self._poll_write():
             self.db.execute(
                 "INSERT OR REPLACE INTO event_summaries VALUES(?,?,?,?)",
                 (event_id, text, state, time.time()),
@@ -285,7 +338,7 @@ class Store:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
-        with self.db:
+        with self._poll_write():
             changed = self.db.execute(
                 f"""
                 UPDATE events SET status='sending',attempts=attempts+1
@@ -303,7 +356,7 @@ class Store:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
-        with self.db:
+        with self._poll_write():
             changed = self.db.execute(
                 f"""
                 UPDATE events SET status='sent',sent_at=?,last_error=''
@@ -321,7 +374,7 @@ class Store:
             return 0
         placeholders = ",".join("?" for _ in ids)
         now = time.time()
-        with self.db:
+        with self._poll_write():
             rows = self.db.execute(
                 f"""
                 SELECT id,attempts FROM events
@@ -356,7 +409,7 @@ class Store:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
-        with self.db:
+        with self._poll_write():
             changed = self.db.execute(
                 f"""
                 UPDATE events SET status='failed',last_error=?,next_attempt=0,manual_retry=1
@@ -405,8 +458,11 @@ class Store:
         return result
 
     def counts(self, owner: str) -> dict[str, int]:
+        repository_count = self.db.execute(
+            "SELECT COUNT(*) FROM repositories WHERE owner=? AND active=1", (owner,)
+        ).fetchone()[0]
         counts = {
-            "repositories": len(self.repositories(owner)),
+            "repositories": repository_count,
             "pending": 0,
             "sent": 0,
             "failed": 0,

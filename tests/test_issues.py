@@ -261,6 +261,38 @@ class IssueGatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.client._request.await_count, 2 + limit)
                 self.assert_read_only_requests()
 
+    async def test_detail_limits_utf8_bytes_across_pages_and_keeps_whole_comments(self):
+        first = API + REPO_PATH + "/issues/7/comments?per_page=100"
+        next_page = {"link": f'<{first}&page=2>; rel="next"'}
+        body = "测" * 50000
+        self.client._request.side_effect = [
+            (repository(), {}),
+            (issue(), {}),
+            ([comment(1, body=body), comment(2, body=body)], next_page),
+            ([comment(3, body=body), comment(4, body=body)], {}),
+        ]
+        result = await self.gateway.detail(REPO, 7)
+        self.assertEqual([item["id"] for item in result["comments"]], [1, 2, 3])
+        self.assertTrue(all(item["body"] == body for item in result["comments"]))
+        self.assertTrue(result["comments_truncated"])
+
+    async def test_detail_at_exact_byte_limit_only_truncates_when_more_exist(self):
+        first = API + REPO_PATH + "/issues/7/comments?per_page=100"
+        page = [comment(i, body="a" * 32768) for i in range(1, 17)]
+        for more in (True, False):
+            with self.subTest(more=more):
+                headers = {"link": f'<{first}&page=2>; rel="next"'} if more else {}
+                self.client._request.reset_mock()
+                self.client._request.side_effect = [
+                    (repository(), {}),
+                    (issue(), {}),
+                    (page, headers),
+                ]
+                result = await self.gateway.detail(REPO, 7)
+                self.assertEqual(len(result["comments"]), 16)
+                self.assertEqual(result["comments_truncated"], more)
+                self.assertEqual(self.client._request.await_count, 3)
+
     async def test_detail_rejects_malformed_comments(self):
         for raw in (
             {"comments": []},
@@ -384,6 +416,22 @@ class IssueGatewayTests(unittest.IsolatedAsyncioTestCase):
             [entry.args[0] for entry in self.client._request.await_args_list],
             ["GET", "GET", "PATCH"],
         )
+
+    async def test_patch_response_must_confirm_requested_state(self):
+        for requested, actual in (("closed", "open"), ("open", "closed")):
+            with self.subTest(requested=requested):
+                self.client._request.reset_mock()
+                self.client._request.side_effect = [
+                    (repository(), {}),
+                    (issue(state=actual), {}),
+                    (issue(state=actual), {}),
+                ]
+                with self.assertRaisesRegex(GitHubError, "状态不匹配"):
+                    await self.gateway.change_state(REPO, 7, requested)
+                self.assertEqual(
+                    [entry.args[0] for entry in self.client._request.await_args_list],
+                    ["GET", "GET", "PATCH"],
+                )
 
     async def test_failed_post_is_never_retried(self):
         for action in ("create", "comment"):

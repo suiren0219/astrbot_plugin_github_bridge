@@ -212,6 +212,14 @@ class PresetCleanupTests(unittest.TestCase):
         self.assertNotIn("issue_repositories", store.cleared_legacy_presets)
         self.assertIn("github_owner", store.cleared_legacy_presets)
 
+    def test_unchanged_settings_update_skips_disk_write(self):
+        store = SettingsStore(self.root)
+        previous = store.value
+        with patch("github_bridge.settings.secure_write") as writer:
+            self.assertIs(store.update({"enabled": False}), previous)
+            self.assertIs(store.update({"github_token": ""}), previous)
+        writer.assert_not_called()
+
     def test_failed_save_keeps_migration_warning(self):
         self.write_old(**LEGACY_PRESETS)
         store = SettingsStore(self.root)

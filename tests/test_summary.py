@@ -850,6 +850,7 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         self.sender.assert_awaited_once()
         self.assertTrue(self.service.summary_warning)
         self.assertGreater(self.service._summary_cooldown, 0.0)
+        self.assertEqual(self.service.cooldown_until, 9999999999.0)
 
     async def test_pr_context_timeout_is_cancelled_and_original_is_sent(self):
         self.enqueue(kind="pull-request")
@@ -971,6 +972,41 @@ class SummaryQueueTests(unittest.IsolatedAsyncioTestCase):
         await self.service.check()
         self.assertNotIn("AI 总结", self.sender.call_args.args[1])
         self.summarizer.assert_awaited_once()
+
+    async def test_repo_detail_overrides_stale_public_listing_for_queued_and_new_events(
+        self,
+    ):
+        cfg = self.settings.value
+        cfg.monitor_commits = cfg.monitor_issues = cfg.monitor_pull_requests = False
+        cfg.monitor_metadata = False
+        client = GitHubClient(cfg)
+        await self.service.client.close()
+        self.service.client = client
+        client.list_repositories = AsyncMock(return_value=[self.repo])
+        client._request = AsyncMock(return_value=(dict(self.repo), {}))
+        client._list = AsyncMock(return_value=[])
+        await self.service.check()
+
+        for index, private in enumerate((True, None), start=1):
+            with self.subTest(private=private):
+                self.enqueue(f"queued-{index}")
+                # enqueue() 使用简化快照，恢复真实采集器需要的发布基线。
+                baseline = await client.observe(self.repo, None)
+                self.store.record(cfg.identity, cfg.target_umo, self.repo, baseline)
+                client._request.return_value = ({**self.repo, "private": private}, {})
+                client._list.return_value = [
+                    {"id": index, "published_at": "2026-11-17T00:00:00Z", "name": "v1"}
+                ]
+                self.assertEqual(await self.service.check(), {"queued": 1, "sent": 2})
+                self.summarizer.assert_not_awaited()
+                self.assertIn("修复导入校验", self.sender.call_args.args[1])
+                self.assertIn("发布 v1", self.sender.call_args.args[1])
+                self.assertIs(
+                    self.store.repositories(cfg.identity)[0]["private"], private
+                )
+                latest = self.store.events(cfg.identity)[0]
+                self.store.discover(cfg.identity, [self.repo])
+                self.assertFalse(self.store.is_public_event(latest, cfg.identity))
 
     async def test_repo_becoming_private_does_not_reuse_public_summary(self):
         event_id = self.enqueue()

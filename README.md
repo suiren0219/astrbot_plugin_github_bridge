@@ -45,7 +45,7 @@ Token 不预置；首次安装监控默认暂停。`monitor_enabled=false` 会�
 - 查看只需 Token 的 Metadata / Issues 读取权限；写入需 **Issues: Read and write**，且仓库已加入设置页的 **“问题写入允许列表”**（与 QQ 创建 Issue 使用同一个 `issue_repositories` 配置）。列表默认为空，因此初始为只读。
 - 只支持配置账号名下、Token 可见且未被排除的仓库。已归档或未开启 Issues 的仓库不可写；Pull Request 不在本工作台范围内。
 - 正文支持输入 Markdown，但当前详情和预览按安全纯文本显示，不渲染 HTML、不自动载入外部图片；标签只读。
-- 每页查询最多 30 个 GitHub 条目并过滤 PR；仅搜索当前页。详情最多预览前 500 条评论（还受 `max_pages` 限制），截断时明确提示并提供原始链接。
+- 每页查询最多 30 个 GitHub 条目并过滤 PR；仅搜索当前页。详情最多预览前 500 条评论（受 `max_pages` 限制），评论正文总量上限为 512 KiB；超限时保留完整评论并明确提示，提供 GitHub 原始讨论链接。
 - 预览绑定当前 Dashboard 用户，10 分钟失效；确认一次即消费，重复点击、并发确认和网络失败都不会自动重放写请求。确认前后若 Token、账号或允许列表变化，预览失效。
 - 预览会隐藏常见凭据，请核对展示出的实际标题和正文；确认后提交的就是该预览内容。失败提示可能表示响应未到达，请先到 GitHub 检查结果，再重新操作。
 - 本轮提供简化的中文 Issue 工作流，不含代码编辑、仓库设置、分支、Pull Request 合并或 Git 客户端操作。受限 iframe 可能无法打开新窗口，可展开“复制链接”在浏览器访问。
@@ -184,7 +184,7 @@ python tools/preview.py --port 8766
 
 测试使用标准库 unittest 与 aiohttp test utilities，无需运行 AstrBot。插件入口测试按已核实的 AstrBot 4.29.4 API 模拟宿主；实际生产 QQ / GitHub 联调仍须在配置好凭据与平台的 AstrBot 实例完成。
 
-开发检查需要单独安装 `ruff`（不属于插件运行依赖）。可用 `python tools/preview.py --event-delay 12` 模拟通知响应乱序，验证快速筛选。
+开发检查需要单独安装 `ruff`（不属于插件运行依赖）。用 Node.js 22.7+ 执行 `node --test tests/import_files.test.mjs` 可验证旧记录导入的文件读取和取消逻辑，无需安装前端依赖。可用 `python tools/preview.py --event-delay 12` 模拟通知响应乱序，验证快速筛选。
 
 发布包生成：`python tools/package.py`。包中不包含 Token、数据库、测试临时目录或下载的需求文档。完整规范对照、修复项和验证范围见 [Wiki 审查记录](docs/WIKI_REVIEW.md)。
 

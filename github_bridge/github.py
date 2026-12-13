@@ -538,6 +538,8 @@ class GitHubClient:
                 "schema": SCHEMA,
                 "repo_id": repo_id,
                 "full_name": current["full_name"],
+                # 即使关闭元数据通知，也要保留本次按 ID 查询的可见性。
+                "private": current.get("private"),
                 "revision": revision,
                 "sampled_at": sampled_at,
                 "sources": sources,

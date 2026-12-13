@@ -10,8 +10,8 @@ from typing import Any
 from astrbot.api import logger
 
 from . import __version__
-from .settings import SettingsStore
-from .storage import Store
+from .settings import Settings, SettingsStore
+from .storage import LeaseLost, Store
 
 Sender = Callable[[str, str], Awaitable[None]]
 MAX_NOTIFICATION_CHARS = 3500
@@ -51,6 +51,7 @@ class BridgeService:
         self._holder = secrets.token_hex(16)
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._close_task: asyncio.Task | None = None
         self._closed = False
         self._check_lock = asyncio.Lock()
 
@@ -68,22 +69,30 @@ class BridgeService:
         return value[:400]
 
     async def start(self) -> None:
-        if self._task is None:
+        if not self._closed and (self._task is None or self._task.done()):
             self._task = asyncio.create_task(self._loop(), name="github-bridge-monitor")
 
     async def close(self) -> None:
-        self._closed = True
-        self._wake.set()
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        async with self._check_lock:
-            await self.client.close()
-        self.store.release(self._holder)
-        self.store.close()
+        if self._close_task is None:
+            self._closed = True
+            self._wake.set()
+            self._close_task = asyncio.create_task(self._shutdown())
+        await asyncio.shield(self._close_task)
+
+    async def _shutdown(self) -> None:
+        try:
+            if self._task is not None:
+                self._task.cancel()
+                await asyncio.gather(self._task, return_exceptions=True)
+        finally:
+            async with self._check_lock:
+                try:
+                    await self.client.close()
+                finally:
+                    try:
+                        self.store.release(self._holder)
+                    finally:
+                        self.store.close()
 
     async def _loop(self) -> None:
         while not self._closed:
@@ -91,10 +100,13 @@ class BridgeService:
             self._wake.clear()
             delay = cfg.poll_interval
             if cfg.enabled:
-                try:
-                    await self.check()
-                except Exception as exc:
-                    self.last_error = self.safe_error(exc)
+                # 子任务取消只结束本轮；取消监控任务本身仍向外传播。
+                (result,) = await asyncio.gather(self.check(), return_exceptions=True)
+                if isinstance(result, asyncio.CancelledError):
+                    self.last_error = "本轮检查被取消，将在下一轮继续"
+                    logger.warning(f"GitHub Bridge {self.last_error}")
+                elif isinstance(result, Exception):
+                    self.last_error = self.safe_error(result)
                     logger.warning(f"GitHub Bridge 检查失败：{self.last_error}")
                 self.next_check = time.time() + delay
             else:
@@ -156,7 +168,7 @@ class BridgeService:
         return False
 
     async def check(self) -> dict[str, int]:
-        if self._check_lock.locked():
+        if self._closed or self._check_lock.locked():
             return {"queued": 0, "sent": 0}
         async with self._check_lock:
             cfg = self.settings.value
@@ -166,113 +178,135 @@ class BridgeService:
             if not self.store.acquire(self._holder, lease_ttl):
                 return {"queued": 0, "sent": 0}
             self.running = True
-            queued = sent = 0
-            failures = []
             heartbeat = asyncio.create_task(self._heartbeat(lease_ttl))
+            poll = asyncio.create_task(self._poll(cfg))
             try:
-                # Any sending rows held from an earlier interrupted attempt are
-                # delivery-unknown; never leave them stranded in this instance.
-                self.store.recover_interrupted()
-                try:
-                    if time.time() < self.cooldown_until:
-                        raise RuntimeError(
-                            "GitHub 限流退避中，已暂停抓取；已落盘通知仍可投递"
-                        )
-                    repos = await self.client.list_repositories()
-                    repos = [
-                        repo for repo in repos if not cfg.excludes(repo["full_name"])
-                    ]
-                    self.store.discover(cfg.identity, repos)
-                    for repo in repos:
-                        try:
-                            previous = self.store.snapshot(cfg.identity, repo["id"])
-                            observation = await self.client.observe(repo, previous)
-                            queued += self.store.record(
-                                cfg.identity, cfg.target_umo, repo, observation
-                            )
-                        except Exception as exc:
-                            error = self.safe_error(exc)
-                            failures.append(f"{repo['full_name']}: {error}")
-                            self.store.record_error(cfg.identity, repo["id"], error)
-                            if self._rate_error(exc):
-                                break
-                except Exception as exc:
-                    failures.append(self.safe_error(exc))
-                    self._rate_error(exc)
-                # GitHub 暂时不可用也继续投递已落盘通知。
-                events = self.store.queue(
-                    cfg.identity, cfg.target_umo, cfg.max_push_per_cycle
+                # 续租失败时立即中断本轮，不等 GitHub、模型或发送超时。
+                done, _ = await asyncio.wait(
+                    (poll, heartbeat), return_when=asyncio.FIRST_COMPLETED
                 )
-                batches = await self._notification_batches(events)
-                for parts, message_events in batches:
-                    event_ids = [event["id"] for event in message_events]
-                    self.store.mark_sending_many(event_ids)
-                    sent_parts = 0
-                    try:
-                        for message in parts:
-                            await asyncio.wait_for(
-                                self.sender(cfg.target_umo, message),
-                                timeout=30,
-                            )
-                            sent_parts += 1
-                    except asyncio.CancelledError:
-                        self._mark_delivery_unknown(
-                            event_ids,
-                            "发送期间任务被取消，送达状态未知。请核对私聊后手动重试。",
-                        )
-                        raise
-                    except Exception as exc:
-                        error = self.safe_error(exc)
-                        try:
-                            if sent_parts or isinstance(exc, asyncio.TimeoutError):
-                                self.store.mark_unknown_many(
-                                    event_ids,
-                                    "消息发送部分成功或超时，送达状态未知。请核对私聊后手动重试。",
-                                )
-                            else:
-                                self.store.mark_failed_many(event_ids, error)
-                        except Exception as mark_exc:
-                            self._mark_delivery_unknown(
-                                event_ids,
-                                "发送失败且本地记录异常，送达状态未知。请核对私聊后手动重试。",
-                                mark_exc,
-                            )
-                            raise
-                        failures.append(f"私聊发送失败：{error}")
-                        if sent_parts or isinstance(exc, asyncio.TimeoutError):
-                            break
-                    else:
-                        try:
-                            self.store.mark_sent_many(event_ids)
-                        except Exception as exc:
-                            # QQ 已返回成功，禁止把记账故障转换为自动重试。
-                            self._mark_delivery_unknown(
-                                event_ids,
-                                "QQ 已接受消息但本地记账失败，送达状态未知。请核对私聊后手动处理。",
-                                exc,
-                            )
-                            raise RuntimeError(
-                                "QQ 已接受通知，但本地发送状态记录失败"
-                            ) from None
-                        sent += len(message_events)
-
-                self.last_check = time.time()
-                self.store.set_meta("last_check", self.last_check)
-                self.last_error = "；".join(failures[:3])
-                logger.info(
-                    f"GitHub Bridge CHECK queued={queued} sent={sent} "
-                    f"failures={len(failures)}"
-                )
-                return {"queued": queued, "sent": sent}
+                if heartbeat in done:
+                    heartbeat.result()
+                    raise LeaseLost("轮询锁续租任务意外停止")
+                return poll.result()
             finally:
+                poll.cancel()
                 heartbeat.cancel()
                 try:
-                    await heartbeat
-                except asyncio.CancelledError:
-                    pass
+                    await asyncio.gather(poll, heartbeat, return_exceptions=True)
                 finally:
-                    self.store.release(self._holder)
                     self.running = False
+                    self.store.release(self._holder)
+
+    async def _poll(self, cfg: Settings) -> dict[str, int]:
+        queued = 0
+        failures = []
+        self.store.recover_interrupted()
+        try:
+            if time.time() < self.cooldown_until:
+                raise RuntimeError("GitHub 限流退避中，已暂停抓取；已落盘通知仍可投递")
+            repos = await self.client.list_repositories()
+            repos = [repo for repo in repos if not cfg.excludes(repo["full_name"])]
+            self.store.discover(cfg.identity, repos)
+            for repo in repos:
+                try:
+                    previous = self.store.snapshot(cfg.identity, repo["id"])
+                    observation = await self.client.observe(repo, previous)
+                    queued += self.store.record(
+                        cfg.identity, cfg.target_umo, repo, observation
+                    )
+                except LeaseLost:
+                    raise
+                except Exception as exc:
+                    error = self.safe_error(exc)
+                    failures.append(f"{repo['full_name']}: {error}")
+                    self.store.record_error(cfg.identity, repo["id"], error)
+                    if self._rate_error(exc):
+                        break
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            failures.append(self.safe_error(exc))
+            self._rate_error(exc)
+
+        # GitHub 暂时不可用也继续投递已落盘通知。
+        self.store.check_lease()
+        sent = await self._deliver(cfg, failures)
+        completed = time.time()
+        self.store.set_meta("last_check", completed)
+        self.last_check = completed
+        self.last_error = "；".join(failures[:3])
+        logger.info(
+            f"GitHub Bridge CHECK queued={queued} sent={sent} failures={len(failures)}"
+        )
+        return {"queued": queued, "sent": sent}
+
+    async def _send_part(self, target: str, message: str) -> None:
+        self.store.check_lease()
+        await self.sender(target, message)
+
+    async def _deliver(self, cfg: Settings, failures: list[str]) -> int:
+        sent = 0
+        events = self.store.queue(cfg.identity, cfg.target_umo, cfg.max_push_per_cycle)
+        for parts, message_events in await self._notification_batches(events):
+            event_ids = [event["id"] for event in message_events]
+            self.store.mark_sending_many(event_ids)
+            sent_parts = 0
+            try:
+                for message in parts:
+                    await asyncio.wait_for(
+                        self._send_part(cfg.target_umo, message), timeout=30
+                    )
+                    sent_parts += 1
+            except LeaseLost:
+                # 新持有者会在 recover_interrupted 中隔离发送中的批次。
+                raise
+            except asyncio.CancelledError:
+                self._mark_delivery_unknown(
+                    event_ids,
+                    "发送期间任务被取消，送达状态未知。请核对私聊后手动重试。",
+                )
+                raise
+            except Exception as exc:
+                error = self.safe_error(exc)
+                uncertain = sent_parts > 0 or isinstance(exc, asyncio.TimeoutError)
+                try:
+                    if uncertain:
+                        self.store.mark_unknown_many(
+                            event_ids,
+                            "消息发送部分成功或超时，送达状态未知。请核对私聊后手动重试。",
+                        )
+                    else:
+                        self.store.mark_failed_many(event_ids, error)
+                except LeaseLost:
+                    raise
+                except Exception as mark_exc:
+                    self._mark_delivery_unknown(
+                        event_ids,
+                        "发送失败且本地记录异常，送达状态未知。请核对私聊后手动重试。",
+                        mark_exc,
+                    )
+                    raise
+                failures.append(f"私聊发送失败：{error}")
+                if uncertain:
+                    break
+            else:
+                try:
+                    self.store.mark_sent_many(event_ids)
+                except LeaseLost:
+                    raise
+                except Exception as exc:
+                    # QQ 已返回成功，禁止把记账故障转换为自动重试。
+                    self._mark_delivery_unknown(
+                        event_ids,
+                        "QQ 已接受消息但本地记账失败，送达状态未知。请核对私聊后手动处理。",
+                        exc,
+                    )
+                    raise RuntimeError(
+                        "QQ 已接受通知，但本地发送状态记录失败"
+                    ) from None
+                sent += len(message_events)
+        return sent
 
     async def _notification_batches(
         self, events: list[dict[str, Any]]
@@ -346,8 +380,7 @@ class BridgeService:
     async def _heartbeat(self, ttl: int) -> None:
         while True:
             await asyncio.sleep(30)
-            if not self.store.acquire(self._holder, ttl):
-                raise RuntimeError("轮询锁已丢失")
+            self.store.renew(self._holder, ttl)
 
     async def summarize_event(self, event: dict[str, Any]) -> str:
         cfg = self.settings.value
@@ -381,6 +414,7 @@ class BridgeService:
                     try:
                         context = await self.client.pull_request_context(event)
                     except GitHubError as exc:
+                        self._rate_error(exc)
                         # 仅单条 PR 版本/可见性/标识不匹配时跳过本条，不触发全局模型冷却。
                         if exc.retry_at is None and exc.status is None:
                             raise _PRSummarySkipped() from None
@@ -501,6 +535,8 @@ class BridgeService:
             raise ValueError("标题须为 1–256 字，正文须为 1–60000 字")
         if not cfg.github_token:
             raise ValueError("请先配置 GitHub Token")
+        if time.time() < self.cooldown_until:
+            raise ValueError("GitHub 请求正在退避，请稍后再试")
         client = self.client_factory(cfg)
         try:
             return await client.create_issue(repo, title.strip(), body.strip())

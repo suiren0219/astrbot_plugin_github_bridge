@@ -1,4 +1,5 @@
 import { createIssueWorkspace } from './issues.js';
+import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
 
 (() => {
   'use strict';
@@ -32,8 +33,7 @@ import { createIssueWorkspace } from './issues.js';
     repositoriesLoading: false,
     eventsLoading: false,
     settingsLoading: false,
-    importGeneration: 0,
-    importFiles: { sent: null, failed: null },
+    importRevision: 0,
     theme: 'system',
     mediaQuery: null,
   };
@@ -43,7 +43,6 @@ import { createIssueWorkspace } from './issues.js';
   const REPO_FILTERS = ['all', 'private', 'archived', 'error'];
   const THEME_CHOICES = ['system', 'light', 'dark', 'amoled'];
   const THEME_STORAGE_KEY = 'github-bridge-theme';
-  const IMPORT_FILE_LIMIT = 512 * 1024;
   const IMPORT_TOTAL_LIMIT = 2 * 1024 * 1024;
 
   const PAGE_LABELS = { overview: '总览', repositories: '仓库', events: '推送', settings: '设置', issues: '问题' };
@@ -1375,20 +1374,21 @@ import { createIssueWorkspace } from './issues.js';
     }
   }
 
-  function resetImportDialog() {
-    const form = $('#import-form');
-    if (form) form.reset();
-    ['sent', 'failed'].forEach((type) => {
-      const stateElement = $(`#import-${type}-file-state`);
-      text(stateElement, '可粘贴或选择文件，每份最多 512 KiB，总请求小于 2 MiB。');
-      const clearButton = $(`[data-clear-import="${type}"]`);
-      if (clearButton) clearButton.hidden = true;
-    });
+  const importFiles = createImportFileReaders($('#import-form'), importChanged);
+
+  function importChanged() {
+    state.importRevision += 1;
     $('#import-error').hidden = true;
-    text($('#import-error'), '');
     $('#import-result').hidden = true;
-    clear($('#import-result'));
     updateImportSubmit();
+  }
+
+  function resetImportDialog() {
+    importFiles.reset();
+    $('#import-form').reset();
+    text($('#import-error'), '');
+    clear($('#import-result'));
+    importChanged();
   }
 
   function openImportDialog() {
@@ -1401,63 +1401,26 @@ import { createIssueWorkspace } from './issues.js';
 
   function closeImportDialog() {
     const dialog = $('#import-dialog');
+    resetImportDialog();
     if (typeof dialog.close === 'function' && dialog.open) dialog.close();
     else dialog.removeAttribute('open');
   }
 
-  function importTextBytes(type) {
-    const value = $(`#import-${type}`)?.value || '';
-    return new TextEncoder().encode(value).byteLength;
-  }
-
   function importSizeError() {
-    if (importTextBytes('sent') > IMPORT_FILE_LIMIT) return '已发送记录内容不能超过 512 KiB。';
-    if (importTextBytes('failed') > IMPORT_FILE_LIMIT) return '失败记录内容不能超过 512 KiB。';
-    if (importTextBytes('sent') + importTextBytes('failed') >= IMPORT_TOTAL_LIMIT - 1024) return '两份记录合计过大，请保持提交请求小于 2 MiB。';
+    const encoder = new TextEncoder();
+    if (encoder.encode($('#import-sent').value).byteLength > IMPORT_FILE_LIMIT) return '已发送记录内容不能超过 512 KiB。';
+    if (encoder.encode($('#import-failed').value).byteLength > IMPORT_FILE_LIMIT) return '失败记录内容不能超过 512 KiB。';
     return '';
   }
 
   function updateImportSubmit() {
-    const sent = $('#import-sent');
-    const failed = $('#import-failed');
-    const button = $('#import-submit');
-    const hasInput = Boolean((sent && sent.value.trim()) || (failed && failed.value.trim()));
-    if (button) button.disabled = !hasInput || Boolean(importSizeError()) || state.importing;
-  }
-
-  function setImportFileState(type, message, showClear) {
-    text($(`#import-${type}-file-state`), message);
-    const clearButton = $(`[data-clear-import="${type}"]`);
-    if (clearButton) clearButton.hidden = !showClear;
-  }
-
-  function readImportFile(type, file) {
-    if (!file) return;
-    state.importFiles[type] = file;
-    if (file.size > IMPORT_FILE_LIMIT) {
-      setImportFileState(type, '文件超过 512 KiB，未读取。', false);
-      toast('单个导入文件不能超过 512 KiB', 'error');
-      return;
+    const hasInput = Boolean($('#import-sent').value.trim() || $('#import-failed').value.trim());
+    const sizeError = importSizeError();
+    if (sizeError) {
+      text($('#import-error'), sizeError);
+      $('#import-error').hidden = false;
     }
-    const otherType = type === 'sent' ? 'failed' : 'sent';
-    if (file.size + (state.importFiles[otherType]?.size || 0) > IMPORT_TOTAL_LIMIT) {
-      setImportFileState(type, '两份文件合计超过 2 MiB，未读取。', false);
-      toast('两份导入文件合计不能达到 2 MiB', 'error');
-      return;
-    }
-    const reader = new FileReader();
-    setImportFileState(type, '正在读取本地文件…', false);
-    reader.addEventListener('load', () => {
-      const textarea = $(`#import-${type}`);
-      if (textarea) textarea.value = typeof reader.result === 'string' ? reader.result : '';
-      setImportFileState(type, `已读取本地文件：${file.name}`, true);
-      updateImportSubmit();
-    });
-    reader.addEventListener('error', () => {
-      setImportFileState(type, '文件读取失败，请改用粘贴内容。', false);
-      toast('本地文件读取失败', 'error');
-    });
-    reader.readAsText(file);
+    $('#import-submit').disabled = !hasInput || importFiles.isReading() || Boolean(sizeError) || state.importing;
   }
 
   function parseImportValue(type) {
@@ -1496,7 +1459,8 @@ import { createIssueWorkspace } from './issues.js';
 
   async function submitImport(event) {
     event.preventDefault();
-    if (state.importing) return;
+    if (state.importing || importFiles.isReading()) return;
+    const revision = state.importRevision;
     const sent = parseImportValue('sent');
     const failed = parseImportValue('failed');
     const errorMessage = sent.error || failed.error;
@@ -1523,7 +1487,7 @@ import { createIssueWorkspace } from './issues.js';
     $('#import-error').hidden = true;
     try {
       const result = await apiPost('/api/import', { sent: sent.value, failed: failed.value });
-      renderImportResult(result);
+      if (revision === state.importRevision) renderImportResult(result);
       toast('旧推送记录已导入');
       announce('旧推送记录已导入');
       await Promise.allSettled([loadStatusOnly(), loadEvents(state.eventStatus)]);
@@ -1534,8 +1498,10 @@ import { createIssueWorkspace } from './issues.js';
         return;
       }
       const message = redact(readErrorMessage(error.data, error.message || '导入失败'));
-      text($('#import-error'), message);
-      $('#import-error').hidden = false;
+      if (revision === state.importRevision) {
+        text($('#import-error'), message);
+        $('#import-error').hidden = false;
+      }
       toast(message, 'error');
     } finally {
       state.importing = false;
@@ -1596,24 +1562,11 @@ import { createIssueWorkspace } from './issues.js';
     on('#discard-settings', 'click', resetSettingsForm);
     on('#test-connection', 'click', testConnection);
     on('#close-import', 'click', closeImportDialog);
+    on('#import-dialog', 'close', (event) => {
+      // Esc 会触发原生关闭。忽略重开后才到达的上一次 close 事件。
+      if (!event.currentTarget.open) resetImportDialog();
+    });
     on('#import-form', 'submit', submitImport);
-    on('#import-sent', 'input', updateImportSubmit);
-    on('#import-failed', 'input', updateImportSubmit);
-    $$('[data-import-file]').forEach((input) => {
-      input.addEventListener('change', () => readImportFile(input.dataset.importFile, input.files && input.files[0]));
-    });
-    $$('[data-clear-import]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const type = button.dataset.clearImport;
-        const textarea = $(`#import-${type}`);
-        const file = $(`#import-${type}-file`);
-        if (textarea) textarea.value = '';
-        if (file) file.value = '';
-        state.importFiles[type] = null;
-        setImportFileState(type, '可粘贴或选择文件，每份最多 512 KiB，总请求小于 2 MiB。', false);
-        updateImportSubmit();
-      });
-    });
     $$('[data-theme-choice]').forEach((button) => {
       button.addEventListener('click', () => applyTheme(button.dataset.themeChoice));
     });

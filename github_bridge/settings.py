@@ -228,6 +228,8 @@ class SettingsStore:
         value = Settings(**updated)
         value.validate()
         notices = [key for key in self.cleared_legacy_presets if key not in patch]
+        if value == self.value and notices == self.cleared_legacy_presets:
+            return self.value
         self._persist(value, notices)
         self.value = value
         self.cleared_legacy_presets = notices
