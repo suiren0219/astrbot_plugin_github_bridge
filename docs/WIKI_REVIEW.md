@@ -11,6 +11,18 @@
 - [Context 实现](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/core/star/context.py)：`register_web_api(route, handler, methods, desc)`，相同路由和方法替换已有注册。
 - [Web API 实现](https://github.com/AstrBotDevs/AstrBot/blob/v4.29.4/astrbot/api/web.py)：请求上下文、`body()`、`query.get(..., type=int)`、`json_response` 和 `error_response`。
 
+## 未发布：仓库规则、构建与评审提醒、日报、Issue 模板
+
+- 仓库规则存于设置里的 JSON 文本，服务端用自写解析器校验后按仓库合并全局开关；规则变化或关闭日报时把暂存的日报事件转回普通队列，避免事件被永久搁置。
+- Actions 采集只用 `GET /repos/{owner}/{repo}/actions/runs`（创建时间窗口）和 `GET /actions/runs/{id}`（逐条跟踪进行中与失败未恢复的运行）。首次只建基线；同一 `id:attempt` 的失败只通知一次；`combo` 为“工作流 ID:分支”，同分支恢复成功才补报。失败记录最多 10 条、7 天，超限不再等待恢复通知。
+- PR 评审只用 `GET /pulls`（打开、按更新时间倒序）、`GET /pulls/{n}/reviews` 和仓库级 `GET /pulls/comments`。为控制请求量，按 PR 的 `updated_at` 缓存，未变化的 PR 不再读取评审；每轮最多查看最近更新的 20 个 PR。评审 ID 单调水位加状态比较识别新评审与撤销，`PENDING` 只记状态、正式提交时才通知。代码评论校验 `pull_request_url` 必须指向当前仓库，链接一律用固定 origin 重建，不采用响应中的地址。
+- 日报在每轮检查后判断本地时刻（`digest_hour` + `digest_utc_offset`），每天最多一次、最多 500 条；日报发送复用普通投递路径，失败事件转为普通失败记录单独退避重试。日报内容为标题与链接，不调用模型。
+- Issue 模板只读 `GET /repos/{owner}/{repo}/contents/.github/ISSUE_TEMPLATE` 及其文件，不跟随 `download_url`；解码前检查 `encoding` 与 `size`，解码后再按实际字节数、UTF-8 合法性和总量上限复核。YAML 子集解析器拒绝锚点、别名、标签、流程映射、跨行标量、重复键和过深嵌套，并给出可读原因；不合格的单个模板只在列表里标记，不中断整次读取。
+- 后台新增 `issue_templates`（GET）与 `issue_template_render`（POST）两个已鉴权路由；渲染只返回标题、正文和必填项提示，不写入 GitHub，实际创建仍需经过一次性的 `issue_prepare` / `issue_confirm` 预览确认。私聊 `/gh issue`、`/gh reply`、`/gh templates`、`/gh new` 沿用同一网关和 15 分钟草稿，回复仍要求仓库在允许列表内。
+- 前端新增四个开关、日报时刻/时区、仓库规则文本域和“日报待发”筛选；新建问题窗口按仓库加载模板并支持套用，失败只提示，不影响直接填写。规则 JSON 在保存前做一次本地结构校验。
+- 本轮新增回归覆盖：规则解析与采集过滤、分支游标复用、缺失分支告警、构建失败/恢复/重跑/跟踪上限与过期、评审首次静音/撤销/草稿提交/代码评论归属、模板解析与列表/渲染、私聊命令与确认流程、面板接口、日报入队与发送。当前全量 295 项测试、334 项子测试通过，另有 6 项 Node 测试与打包内容检查通过。
+- 未完成：没有在真实 AstrBot + QQ + GitHub 上联调这些开关；Dashboard 页面只通过演示服务的接口与静态资源验证，未做浏览器目视检查（本机默认浏览器未连接）。真实仓库的 Actions、模板语法和 API 配额表现仍需在部署环境中确认。
+
 ## 1.2.0 中文问题工作台补充
 
 - 原生 Dashboard 视图新增“问题”入口：仓库选择、问题状态筛选、分页、本页搜索、详情和评论，支持创建、评论、关闭及重开。

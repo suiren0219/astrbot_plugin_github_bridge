@@ -200,8 +200,14 @@ class Store:
         return bool(row.rowcount)
 
     def record(
-        self, owner: str, target: str, repo: dict[str, Any], observation: Observation
+        self,
+        owner: str,
+        target: str,
+        repo: dict[str, Any],
+        observation: Observation,
+        digest=None,
     ) -> int:
+        """digest 为真时，对应事件进入日报队列，而不是立即投递。"""
         count = 0
         listed = repo.get("private")
         observed = observation.snapshot.get("private", listed)
@@ -222,7 +228,13 @@ class Store:
                     ),
                 )
             for event in observation.events:
-                count += self._enqueue(owner, target, event, private=private)
+                count += self._enqueue(
+                    owner,
+                    target,
+                    event,
+                    status="digest" if digest and digest(event) else "pending",
+                    private=private,
+                )
             self.db.execute(
                 """
                 UPDATE repositories SET snapshot=?,last_check=?,error='' WHERE owner=? AND id=?
@@ -292,6 +304,26 @@ class Store:
             )
         ]
 
+    def digest_events(
+        self, owner: str, target: str, limit: int
+    ) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT * FROM events WHERE owner=? AND target=? AND status='digest' "
+                "ORDER BY id LIMIT ?",
+                (owner, target, limit),
+            )
+        ]
+
+    def release_digest(self, owner: str) -> int:
+        """日报关闭或规则变化后，暂存的事件不再等待，恢复为普通待发通知。"""
+        with self._poll_write():
+            return self.db.execute(
+                "UPDATE events SET status='pending' WHERE owner=? AND status='digest'",
+                (owner,),
+            ).rowcount
+
     def summary(self, event_id: int) -> dict[str, Any] | None:
         row = self.db.execute(
             "SELECT summary,state FROM event_summaries WHERE event_id=?", (event_id,)
@@ -343,7 +375,7 @@ class Store:
                 f"""
                 UPDATE events SET status='sending',attempts=attempts+1
                 WHERE id IN ({placeholders})
-                    AND status IN ('pending','failed') AND manual_retry=0
+                    AND status IN ('pending','failed','digest') AND manual_retry=0
                 """,
                 ids,
             ).rowcount
@@ -466,6 +498,7 @@ class Store:
             "pending": 0,
             "sent": 0,
             "failed": 0,
+            "digest": 0,
         }
         for row in self.db.execute(
             "SELECT status,COUNT(*) AS n FROM events WHERE owner=? GROUP BY status",

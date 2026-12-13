@@ -39,7 +39,7 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
   };
 
   const PAGES = ['overview', 'repositories', 'events', 'settings', 'issues'];
-  const EVENT_STATUSES = ['all', 'pending', 'sent', 'failed'];
+  const EVENT_STATUSES = ['all', 'pending', 'sent', 'failed', 'digest'];
   const REPO_FILTERS = ['all', 'private', 'archived', 'error'];
   const THEME_CHOICES = ['system', 'light', 'dark', 'amoled'];
   const THEME_STORAGE_KEY = 'github-bridge-theme';
@@ -86,6 +86,9 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
     'pull-request': { label: 'PR 更新', icon: 'i-commit', className: 'commit' },
     comment: { label: '评论', icon: 'i-chat', className: 'issue' },
     'issue-comment': { label: 'Issue 评论', icon: 'i-chat', className: 'issue' },
+    'pull-comment': { label: 'PR 评论', icon: 'i-chat', className: 'issue' },
+    'pull-review': { label: 'PR 评审', icon: 'i-chat', className: 'issue' },
+    workflow: { label: 'CI 构建', icon: 'i-activity', className: 'metadata' },
     legacy: { label: '旧记录', icon: 'i-import', className: 'metadata' },
     metadata: { label: '仓库信息', icon: 'i-repo', className: 'metadata' },
     repo: { label: '仓库信息', icon: 'i-repo', className: 'metadata' },
@@ -94,6 +97,8 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
     pending: { label: '待推送', className: 'tag-amber', dot: 'dot-amber' },
     sent: { label: '已送达', className: 'tag-green', dot: '' },
     failed: { label: '失败', className: 'tag-red', dot: 'dot-red' },
+    digest: { label: '日报待发', className: 'tag-purple', dot: '' },
+    sending: { label: '发送中', className: 'tag-amber', dot: 'dot-amber' },
   };
 
   class ApiError extends Error {
@@ -913,7 +918,7 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
   function applySettings(settings, preserveDraft = false) {
     if (!settings || typeof settings !== 'object') return;
     const dirty = preserveDraft && state.settingsDirty;
-    const draft = dirty ? Object.fromEntries($$('#settings-form input').map((input) => [input.id, input.value])) : null;
+    const draft = dirty ? Object.fromEntries($$('#settings-form input, #settings-form textarea').map((input) => [input.id, input.value])) : null;
     const publicSettings = { ...settings };
     delete publicSettings.github_token;
     state.settings = publicSettings;
@@ -934,6 +939,9 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
       'max-pages': settings.max_pages,
       'summary-provider': settings.ai_summary_provider_id,
       'summary-timeout': settings.ai_summary_timeout,
+      'digest-hour': settings.digest_hour,
+      'digest-offset': settings.digest_utc_offset,
+      'repository-rules': settings.repository_rules,
     };
     Object.entries(values).forEach(([id, value]) => {
       const element = $(`#${id}`);
@@ -952,7 +960,7 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
     }
     const token = $('#github-token');
     if (token) token.value = '';
-    ['enabled', 'monitor_commits', 'monitor_releases', 'monitor_pull_requests', 'monitor_issues', 'monitor_metadata', 'ai_summary_enabled', 'ai_summary_private'].forEach((key) => {
+    ['enabled', 'monitor_commits', 'monitor_releases', 'monitor_pull_requests', 'monitor_issues', 'monitor_metadata', 'monitor_actions', 'monitor_pr_reviews', 'include_prerelease', 'digest_enabled', 'ai_summary_enabled', 'ai_summary_private'].forEach((key) => {
       $$(`[data-setting-toggle="${key}"]`).forEach((button) => setSwitch(button, asBoolean(settings[key]), false));
     });
     if (draft) Object.entries(draft).forEach(([id, value]) => { document.getElementById(id).value = value; });
@@ -1026,6 +1034,13 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
       monitor_pull_requests: Boolean(state.settings && state.settings.monitor_pull_requests),
       monitor_issues: Boolean(state.settings && state.settings.monitor_issues),
       monitor_metadata: Boolean(state.settings && state.settings.monitor_metadata),
+      monitor_actions: Boolean(state.settings && state.settings.monitor_actions),
+      monitor_pr_reviews: Boolean(state.settings && state.settings.monitor_pr_reviews),
+      include_prerelease: state.settings ? state.settings.include_prerelease !== false : true,
+      digest_enabled: Boolean(state.settings && state.settings.digest_enabled),
+      digest_hour: Number.parseInt($('#digest-hour').value, 10),
+      digest_utc_offset: Number.parseInt($('#digest-offset').value, 10),
+      repository_rules: $('#repository-rules').value.trim(),
       issue_repositories: $('#issue-repositories').value.trim(),
       excluded_repositories: $('#excluded-repositories').value.trim(),
       request_timeout: Number.parseInt($('#request-timeout').value, 10),
@@ -1050,9 +1065,21 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
       ['request_timeout', 5, 120],
       ['max_pages', 1, 100],
       ['ai_summary_timeout', 3, 60],
+      ['digest_hour', 0, 23],
+      ['digest_utc_offset', -12, 14],
     ];
     for (const [key, minimum, maximum] of numericRules) {
       if (!Number.isInteger(patch[key]) || patch[key] < minimum || patch[key] > maximum) return `${key} 不在允许范围内。`;
+    }
+    // 规则在保存前先做一次本地检查，避免整份配置因 JSON 写错而被拒绝。
+    if (patch.repository_rules) {
+      let rules = null;
+      try { rules = JSON.parse(patch.repository_rules); } catch (_error) { return '仓库规则不是有效的 JSON。'; }
+      if (!rules || typeof rules !== 'object' || Array.isArray(rules)) return '仓库规则须是以仓库名为键的 JSON 对象。';
+      for (const [name, rule] of Object.entries(rules)) {
+        if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)?$/.test(name)) return `仓库规则的键“${name}”不是有效的仓库名。`;
+        if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return `仓库“${name}”的规则须是 JSON 对象。`;
+      }
     }
     return '';
   }
@@ -1140,6 +1167,10 @@ import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
       monitor_pull_requests: 'PR 更新监控',
       monitor_issues: 'Issue 监控',
       monitor_metadata: '仓库信息监控',
+      monitor_actions: 'CI 构建监控',
+      monitor_pr_reviews: 'PR 评论与评审监控',
+      include_prerelease: '预发布版本通知',
+      digest_enabled: '每日日报',
       ai_summary_enabled: 'AI 总结',
       ai_summary_private: '私有内容总结',
     }[key] || '设置';

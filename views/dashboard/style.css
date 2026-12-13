@@ -793,6 +793,9 @@ body:has(dialog[open]) { overflow: hidden; }
 .issue-dialog > .muted { font-size: 12px; overflow-wrap: anywhere; }
 .issue-write-form { margin-top: 24px; }
 .issue-write-form > .button { margin-top: 20px; }
+.issue-template-row { display: flex; gap: 10px; align-items: center; }
+.issue-template-row select { flex: 1; min-width: 0; min-height: 48px; background: var(--surface-soft); border-radius: 12px; padding: 12px 15px; font-size: 14px; }
+.issue-template-row .button { flex-shrink: 0; min-height: 48px; }
 .issue-preview { margin-top: 22px; border-radius: 18px; background: var(--surface-soft); padding: 20px; overflow-wrap: anywhere; }
 .issue-preview > h3 { margin: 12px 0; font-size: 17px; }
 .issue-preview > .mono { font-size: 12px; color: var(--muted); }

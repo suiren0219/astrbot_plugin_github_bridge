@@ -5,17 +5,27 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from astrbot.api import logger
 
 from . import __version__
+from .rules import KIND_TYPES
 from .settings import Settings, SettingsStore
 from .storage import LeaseLost, Store
 
 Sender = Callable[[str, str], Awaitable[None]]
 MAX_NOTIFICATION_CHARS = 3500
 NOTIFICATION_SEPARATOR = "\n\n──────────\n\n"
+DIGEST_LIMIT = 500
+ISSUE_REF = re.compile(
+    # 接受完整链接、从地址栏复制的 github.com/... 以及 仓库#编号。
+    r"^(?:(?:https?://)?(?:www\.)?github\.com/)?"
+    r"([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)(?:/issues/|#)([1-9][0-9]*)"
+    r"(?:[/?#].*)?$",
+    re.I,
+)
 
 
 class _PRSummarySkipped(Exception):
@@ -141,6 +151,12 @@ class BridgeService:
                 ):
                     self.summary_warning = ""
                     self._summary_cooldown = 0.0
+                if (
+                    not value.digest_enabled
+                    or value.repository_rules != previous.repository_rules
+                ):
+                    # 日报关闭或规则变化后，暂存的事件不再等待，转为普通待发通知。
+                    self.store.release_digest(previous.identity)
                 self._wake.set()
         return value.public()
 
@@ -213,7 +229,14 @@ class BridgeService:
                     previous = self.store.snapshot(cfg.identity, repo["id"])
                     observation = await self.client.observe(repo, previous)
                     queued += self.store.record(
-                        cfg.identity, cfg.target_umo, repo, observation
+                        cfg.identity,
+                        cfg.target_umo,
+                        repo,
+                        observation,
+                        digest=self._digest_filter(cfg, repo["full_name"]),
+                    )
+                    failures.extend(
+                        f"{repo['full_name']}: {note}" for note in observation.warnings
                     )
                 except LeaseLost:
                     raise
@@ -232,6 +255,7 @@ class BridgeService:
         # GitHub 暂时不可用也继续投递已落盘通知。
         self.store.check_lease()
         sent = await self._deliver(cfg, failures)
+        sent += await self._send_digest(cfg, failures)
         completed = time.time()
         self.store.set_meta("last_check", completed)
         self.last_check = completed
@@ -245,10 +269,15 @@ class BridgeService:
         self.store.check_lease()
         await self.sender(target, message)
 
-    async def _deliver(self, cfg: Settings, failures: list[str]) -> int:
+    async def _deliver(self, cfg: Settings, failures: list[str], batches=None) -> int:
+        """按批领取、发送并记账；传入 batches 时发送日报等已选定的通知。"""
         sent = 0
-        events = self.store.queue(cfg.identity, cfg.target_umo, cfg.max_push_per_cycle)
-        for parts, message_events in await self._notification_batches(events):
+        if batches is None:
+            events = self.store.queue(
+                cfg.identity, cfg.target_umo, cfg.max_push_per_cycle
+            )
+            batches = await self._notification_batches(events)
+        for parts, message_events in batches:
             event_ids = [event["id"] for event in message_events]
             self.store.mark_sending_many(event_ids)
             sent_parts = 0
@@ -315,24 +344,33 @@ class BridgeService:
         for event in events:
             summary = await self.summarize_event(event)
             rendered.append((self.format_event(event, summary), event))
+        return self._pack(rendered)
 
+    @classmethod
+    def _pack(
+        cls,
+        items: list[tuple[str, dict[str, Any]]],
+        heading: str = "",
+        limit: int = MAX_NOTIFICATION_CHARS,
+    ) -> list[tuple[list[str], list[dict[str, Any]]]]:
+        """把文本按平台安全长度合并成多条消息，并保留每条消息对应的事件。"""
         batches: list[tuple[list[str], list[dict[str, Any]]]] = []
         current_text: list[str] = []
         current_events: list[dict[str, Any]] = []
         current_length = 0
-        for text, event in rendered:
+        for text, event in items:
             separator_length = len(NOTIFICATION_SEPARATOR) if current_text else 0
-            if len(text) > MAX_NOTIFICATION_CHARS:
+            if len(text) > limit:
                 if current_text:
                     batches.append(
                         ([NOTIFICATION_SEPARATOR.join(current_text)], current_events)
                     )
                     current_text, current_events, current_length = [], [], 0
-                batches.append((self._split_notification(text), [event]))
+                batches.append((cls._split_notification(text), [event]))
                 continue
 
             addition = len(text) + separator_length
-            if current_text and current_length + addition > MAX_NOTIFICATION_CHARS:
+            if current_text and current_length + addition > limit:
                 batches.append(
                     ([NOTIFICATION_SEPARATOR.join(current_text)], current_events)
                 )
@@ -345,7 +383,63 @@ class BridgeService:
             batches.append(
                 ([NOTIFICATION_SEPARATOR.join(current_text)], current_events)
             )
+        if heading and batches:
+            parts, events = batches[0]
+            batches[0] = ([heading + "\n\n" + parts[0], *parts[1:]], events)
         return batches
+
+    def _digest_filter(self, cfg: Settings, full_name: str):
+        """返回判断事件是否进入日报的函数；未开启日报或未配置该仓库时返回空。"""
+        if not cfg.digest_enabled:
+            return None
+        types = cfg.rule(full_name).get("digest") or []
+        if not types:
+            return None
+        return lambda event: KIND_TYPES.get(event.kind) in types
+
+    @staticmethod
+    def _digest_day(cfg: Settings) -> str | None:
+        """到达设定的本地时间后返回当天日期，否则返回空。"""
+        local = datetime.now(timezone.utc) + timedelta(hours=cfg.digest_utc_offset)
+        return local.date().isoformat() if local.hour >= cfg.digest_hour else None
+
+    async def _send_digest(self, cfg: Settings, failures: list[str]) -> int:
+        today = self._digest_day(cfg)
+        if today is None or self.store.meta("last_digest") == today:
+            return 0
+        events = self.store.digest_events(cfg.identity, cfg.target_umo, DIGEST_LIMIT)
+        if not events:
+            self.store.set_meta("last_digest", today)
+            return 0
+        labels = {
+            "commit": "提交",
+            "release": "发布",
+            "pull-request": "PR",
+            "issue": "Issue",
+            "issue-event": "Issue",
+            "comment": "评论",
+            "pull-comment": "PR 评论",
+            "pull-review": "PR 评审",
+            "metadata": "仓库",
+            "workflow": "CI",
+        }
+        lines = [
+            (
+                f"[{labels.get(event['kind'], event['kind'])}] {event['repo']} · "
+                f"{event['title'][:120]}\n{event['url']}",
+                event,
+            )
+            for event in events
+        ]
+        heading = f"GitHub 日报 · {today}（{len(events)} 条）"
+        if len(events) == DIGEST_LIMIT:
+            heading += "，其余动态并入下一次日报"
+        # 标题加在首条消息前，预留空间避免超出平台单条上限。
+        sent = await self._deliver(
+            cfg, failures, self._pack(lines, heading, MAX_NOTIFICATION_CHARS - 300)
+        )
+        self.store.set_meta("last_digest", today)
+        return sent
 
     @staticmethod
     def _split_notification(text: str) -> list[str]:
@@ -390,6 +484,9 @@ class BridgeService:
             text = metadata_summary(event)
             self.store.save_summary(event["id"], text, "ready")
             return text
+        if event.get("kind") == "workflow":
+            # 构建通知已写明结果、分支和触发方式，不再调用模型。
+            return ""
         if not cfg.ai_summary_enabled or self.summarizer is None:
             return ""
         if not cfg.ai_summary_private and not self.store.is_public_event(
@@ -460,6 +557,9 @@ class BridgeService:
             "issue": "Issue 动态",
             "issue-event": "Issue 动态",
             "comment": "Issue 评论",
+            "pull-comment": "PR 评论",
+            "pull-review": "PR 评审",
+            "workflow": "CI 构建",
             "metadata": "仓库变化",
             "legacy": "历史通知重试",
         }
@@ -525,10 +625,111 @@ class BridgeService:
             "preview": False,
         }
 
+    async def _with_client(self, operation):
+        """用独立客户端执行一次只读或确认后的写操作，并统一退避和脱敏。"""
+        cfg = self.settings.value
+        if not cfg.github_owner or not cfg.github_token:
+            raise ValueError("请先保存 GitHub 用户名和 Token")
+        if time.time() < self.cooldown_until:
+            raise ValueError("GitHub 请求正在退避，请稍后再试")
+        client = self.client_factory(cfg)
+        try:
+            return await operation(client)
+        except Exception as exc:
+            self._rate_error(exc)
+            raise ValueError(self.safe_error(exc)) from None
+        finally:
+            await client.close()
+
+    def _full(self, repo: Any) -> str:
+        """仓库名称可用短名称或完整的 owner/repo。"""
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValueError("请填写仓库名称")
+        repo = repo.strip()
+        return repo if "/" in repo else f"{self.settings.value.github_owner}/{repo}"
+
+    def parse_issue_ref(self, text: str) -> tuple[str, int]:
+        """接受 Issue 链接、仓库#编号或仓库名#编号；越权仓库在请求前拒绝。"""
+        match = ISSUE_REF.fullmatch((text or "").strip())
+        if not match:
+            raise ValueError("请提供 Issue 链接，或 仓库#编号，例如 demo-app#12")
+        repo, number = match[1], int(match[2])
+        if "/" not in repo:
+            repo = f"{self.settings.value.github_owner}/{repo}"
+        return repo, number
+
+    async def view_issue(self, repo: str, number: int) -> dict[str, Any]:
+        from .issues import IssueGateway
+
+        repo = self._full(repo)
+
+        async def read(client):
+            return await IssueGateway(client).get_issue(repo, number)
+
+        return await self._with_client(read)
+
+    async def create_comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
+        from .issues import IssueGateway
+
+        if not isinstance(body, str) or not 1 <= len(body.strip()) <= 60000:
+            raise ValueError("评论须为 1–60000 个字符")
+        repo = self._full(repo)
+
+        async def write(client):
+            return await IssueGateway(client).add_comment(repo, number, body.strip())
+
+        return await self._with_client(write)
+
+    async def templates(self, repo: str) -> list[dict[str, Any]]:
+        from .issue_templates import IssueTemplates
+
+        name = self._full(repo)
+        return await self._with_client(lambda client: IssueTemplates(client).list(name))
+
+    async def resolve_template(self, repo: str, choice: str) -> str:
+        """按模板名、文件名或不带扩展名的文件名找到唯一的模板文件。"""
+        wanted = (choice or "").strip().casefold()
+        if not wanted:
+            raise ValueError("请填写模板名")
+        items = await self.templates(repo)
+        # 解析失败的模板不能生成草稿，只在列表里提示。
+        usable = [item for item in items if not item["error"]]
+        matched = [
+            item["file"]
+            for item in usable
+            if wanted
+            in {
+                item["file"].casefold(),
+                item["file"].rsplit(".", 1)[0].casefold(),
+                item["name"].casefold(),
+            }
+        ]
+        if len(matched) != 1:
+            names = (
+                "、".join(item["name"] for item in usable)
+                or "该仓库没有可用的 Issue 模板"
+            )
+            raise ValueError(f"模板未找到或不唯一，可用模板：{names}")
+        return matched[0]
+
+    async def render_template(
+        self, repo: str, filename: str, title: str, body: str
+    ) -> dict[str, Any]:
+        from .issue_templates import IssueTemplates
+
+        repo = self._full(repo)
+
+        async def render(client):
+            return await IssueTemplates(client).render(repo, filename, title, body)
+
+        rendered = await self._with_client(render)
+        if len(rendered["body"]) > 6000:
+            raise ValueError("模板生成的正文过长，请在管理页的问题工作台中使用该模板")
+        return rendered
+
     async def create_issue(self, repo: str, title: str, body: str) -> dict[str, Any]:
         cfg = self.settings.value
-        if "/" not in repo:
-            repo = f"{cfg.github_owner}/{repo}"
+        repo = self._full(repo)
         if not cfg.allows_issue(repo):
             raise ValueError("该仓库不在 issue 允许列表中")
         if not 1 <= len(title.strip()) <= 256 or not 1 <= len(body.strip()) <= 60000:

@@ -140,3 +140,46 @@ class WorkbenchAPITests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 400)
         self.assertEqual(len(self.github.issue_data["demo-app"]), 3)
+
+    async def test_templates_are_listed_and_rendered_without_creating_issues(self):
+        response = await self.client.get(
+            "/api/issue_templates", params={"repo": "demo-user/demo-app"}
+        )
+        self.assertEqual(response.status, 200, await response.text())
+        items = (await response.json())["items"]
+        self.assertEqual(
+            [(item["file"], item["name"], item["error"]) for item in items],
+            [("feature.yml", "功能建议", ""), ("bug.md", "缺陷报告", "")],
+        )
+        response = await self.client.get(
+            "/api/issue_templates", params={"repo": "demo-user/demo-calendar"}
+        )
+        self.assertEqual((await response.json())["items"], [])
+        payload = {
+            "repo": "demo-user/demo-app",
+            "file": "feature.yml",
+            "title": "记住筛选条件",
+            "body": "重新打开时保留上次的筛选",
+        }
+        response = await self.client.post("/api/issue_template_render", json=payload)
+        self.assertEqual(response.status, 200, await response.text())
+        rendered = await response.json()
+        self.assertEqual(rendered["title"], "[Feature]: 记住筛选条件")
+        self.assertEqual(rendered["missing"], ["影响范围"])
+        self.assertIn("重新打开时保留上次的筛选", rendered["body"])
+        # 渲染只生成预览内容，创建 Issue 仍需单独确认。
+        self.assertEqual(len(self.github.issue_data["demo-app"]), 3)
+        for broken in (
+            {**payload, "repo": "demo-user/demo-chat"},
+            {**payload, "repo": "other-owner/demo-app"},
+            {**payload, "file": "missing.yml"},
+            {**payload, "file": "../feature.yml"},
+            {**payload, "title": " "},
+            {**payload, "body": "x" * 60001},
+            {key: value for key, value in payload.items() if key != "file"},
+        ):
+            with self.subTest(broken=broken):
+                response = await self.client.post(
+                    "/api/issue_template_render", json=broken
+                )
+                self.assertEqual(response.status, 400, await response.text())

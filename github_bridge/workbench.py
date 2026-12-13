@@ -97,6 +97,31 @@ class IssueWorkbench:
     async def detail(self, repo, number):
         return await self.run(lambda client: IssueGateway(client).detail(repo, number))
 
+    async def templates(self, repo):
+        from .issue_templates import IssueTemplates
+
+        return await self.run(lambda client: IssueTemplates(client).list(repo))
+
+    async def render_template(self, data: dict):
+        from .issue_templates import IssueTemplates
+
+        repo, filename = data.get("repo"), data.get("file")
+        if not isinstance(repo, str) or not isinstance(filename, str):
+            raise ValueError("请选择仓库和 Issue 模板")
+        # 模板用于创建 Issue，先在本地确认写入授权。
+        cfg = self.service.settings.value
+        if not cfg.allows_issue(repo) or cfg.excludes(repo):
+            raise ValueError("该仓库不在本人 Issue 允许列表中，请先在设置中授权")
+        body = data.get("body", "")
+        if not isinstance(body, str) or len(body) > 60000:
+            raise ValueError("补充说明不能超过 60000 个字符")
+        title = self.text(data.get("title"), "标题", 256)
+
+        async def render(client):
+            return await IssueTemplates(client).render(repo, filename, title, body)
+
+        return await self.run(render)
+
     def text(self, value: Any, field: str, maximum: int) -> str:
         if not isinstance(value, str) or not 1 <= len(value.strip()) <= maximum:
             raise ValueError(f"{field}须为 1–{maximum} 个字符")

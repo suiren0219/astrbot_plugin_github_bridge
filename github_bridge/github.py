@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 import aiohttp
 
 from .models import Event, Observation
+from .rules import labels_match
 from .settings import REPO_PATTERN, Settings
 
 API = "https://api.github.com"
@@ -440,6 +441,7 @@ class GitHubClient:
         occurred_at: str,
         url: str = "",
         legacy_keys: tuple[str, ...] = (),
+        metadata: dict | None = None,
     ) -> Event:
         return Event(
             key=f"github:{_id(repo)}:{suffix}",
@@ -450,6 +452,7 @@ class GitHubClient:
             url=self._safe(url, 1000),
             occurred_at=occurred_at,
             legacy_keys=legacy_keys,
+            metadata=dict(metadata or {}),
         )
 
     async def observe(self, repo: dict, previous: dict | None) -> Observation:
@@ -473,18 +476,29 @@ class GitHubClient:
         revision = int(previous.get("revision", 0)) + 1 if previous else 1
         sources: dict[str, dict] = {}
         events: list[Event] = []
-        for source, enabled in (
-            ("commits", self.settings.monitor_commits),
-            ("releases", self.settings.monitor_releases),
-            ("pulls", self.settings.monitor_pull_requests),
-            ("issues", self.settings.monitor_issues),
-            ("issue_events", self.settings.monitor_issues),
-            ("comments", self.settings.monitor_issues),
-        ):
+        self._warnings = []
+        # 全局开关是默认值，单仓库规则可以覆盖；关闭的类型静音重建基线，不补发历史。
+        enabled = {
+            source: self.settings.monitors(name, source)
+            for source in (
+                "commits",
+                "releases",
+                "pulls",
+                "issues",
+                "issue_events",
+                "comments",
+                "actions",
+                "reviews",
+            )
+        }
+        # PR 讨论评论与 Issue 评论共用同一端点。
+        enabled["comments"] = enabled["comments"] or enabled["reviews"]
+        rule = self.settings.rule(name)
+        for source, on in enabled.items():
             old = old_sources.get(source)
             baseline = old if old and old.get("enabled") else None
             if (
-                not enabled
+                not on
                 or source in {"issues", "issue_events", "comments"}
                 and current.get("has_issues") is False
             ):
@@ -494,10 +508,12 @@ class GitHubClient:
             state, discovered = await collector(current, baseline, sampled_at)
             sources[source] = {"enabled": True, **state}
             if baseline is not None:
-                events.extend(discovered)
+                events.extend(
+                    event for event in discovered if labels_match(event, rule)
+                )
         metadata = {key: current.get(key) for key in _METADATA}
         old_metadata = old_sources.get("metadata", {})
-        if self.settings.monitor_metadata:
+        if self.settings.monitors(name, "metadata"):
             if old_metadata.get("enabled") and metadata != old_metadata.get("values"):
                 changed = {
                     key: {
@@ -545,6 +561,7 @@ class GitHubClient:
                 "sources": sources,
             },
             events=list({event.key: event for event in events}.values()),
+            warnings=list(self._warnings),
         )
 
     async def _collect_pulls(
@@ -575,43 +592,77 @@ class GitHubClient:
             (f"{repo['full_name'].casefold()}@{sha}",),
         )
 
-    async def _collect_commits(
-        self, repo: dict, old: dict | None, sampled_at: str
-    ) -> tuple[dict, list[Event]]:
-        branch = repo.get("default_branch")
-        if not branch:
-            return {"branch": branch, "head": None}, []
-        path = f"/repos/{repo['full_name']}"
+    async def _branch_commits(
+        self,
+        repo: dict,
+        path: str,
+        branch: str,
+        base: str | None,
+        sampled_at: str,
+        *,
+        optional: bool,
+    ) -> tuple[list[Event], str | None]:
+        """返回分支自 base 以来的新提交和当前 HEAD；base 为空时只建立基线。"""
         try:
             commits, _ = await self._request(
                 "GET", path + "/commits", params={"sha": branch, "per_page": 1}
             )
         except GitHubError as exc:
-            if exc.status == 409 and (old is None or old.get("head") is None):
-                return {"branch": branch, "head": None}, []
+            # 规则指定的分支可能已删除或写错：跳过并提示，不阻断整个仓库。
+            if optional and exc.status == 404:
+                self._warnings.append(f"分支 {branch} 不存在或不可访问，已跳过")
+                return [], None
+            if exc.status == 409 and base is None:
+                return [], None
             raise
         if (
             not isinstance(commits, list)
             or len(commits) != 1
             or not isinstance(commits[0], dict)
         ):
-            raise GitHubError("无法读取默认分支 HEAD，未推进提交游标")
+            raise GitHubError(f"无法读取分支 {branch} 的 HEAD，未推进提交游标")
         head = _sha(commits[0].get("sha"))
-        state = {"branch": branch, "head": head}
-        if old is None or old.get("branch") != branch or old.get("head") == head:
-            return state, []
-        base = old.get("head")
-        if base is None:
-            # 空仓库首次出现提交：沿完整历史回溯；有 merge 时显式要求 compare 基线。
-            collected = await self._walk_commits(path, head, None)
-        else:
-            base = _sha(base)
-            collected = await self._compare(path, base, head)
-            if collected is None:
-                collected = await self._walk_commits(path, head, base)
-        return state, [
+        if base is None or base == head:
+            return [], head
+        base = _sha(base)
+        # 空仓库首次出现提交：沿完整历史回溯；有 merge 时显式要求 compare 基线。
+        collected = await self._compare(path, base, head)
+        if collected is None:
+            collected = await self._walk_commits(path, head, base)
+        return [
             self._commit_event(repo, commit, sampled_at) for commit in collected
-        ]
+        ], head
+
+    async def _collect_commits(
+        self, repo: dict, old: dict | None, sampled_at: str
+    ) -> tuple[dict, list[Event]]:
+        path = f"/repos/{repo['full_name']}"
+        # 未指定分支时沿用默认分支；指定后只监控列出的分支，游标按分支保存。
+        branches = self.settings.rule(repo["full_name"]).get("branches")
+        if not branches:
+            branch = repo.get("default_branch")
+            if not branch:
+                return {"branch": branch, "head": None}, []
+            base = old.get("head") if old and old.get("branch") == branch else None
+            collected, head = await self._branch_commits(
+                repo, path, branch, base, sampled_at, optional=False
+            )
+            return {"branch": branch, "head": head}, collected
+        heads: dict[str, str | None] = {}
+        events: list[Event] = []
+        known: dict[str, str | None] = dict(old.get("branches") or {}) if old else {}
+        if old and old.get("branch"):
+            known.setdefault(old["branch"], old.get("head"))
+        for branch in branches:
+            collected, head = await self._branch_commits(
+                repo, path, branch, known.get(branch), sampled_at, optional=True
+            )
+            heads[branch] = head
+            events.extend(collected)
+        # 同一提交出现在多个分支时只保留一条通知。
+        return {"branch": None, "head": None, "branches": heads}, list(
+            {event.key: event for event in events}.values()
+        )
 
     async def _compare(self, path: str, base: str, head: str) -> list[dict] | None:
         collected: dict[str, dict] = {}
@@ -620,7 +671,7 @@ class GitHubClient:
             async for page in self._pages(path + f"/compare/{base}...{head}"):
                 if not isinstance(page, dict) or page.get("status") != "ahead":
                     raise GitHubError(
-                        "默认分支历史被改写或发生分叉，无法确认新增提交；需重新建立基线"
+                        "分支历史被改写或发生分叉，无法确认新增提交；需重新建立基线"
                     )
                 if (page.get("base_commit") or {}).get("sha") != base:
                     raise GitHubError("GitHub compare 基准不一致，未推进提交游标")
@@ -683,13 +734,21 @@ class GitHubClient:
         entries = await self._list(f"/repos/{repo['full_name']}/releases")
         seen = set(old.get("published", [])) if old else set()
         events: list[Event] = []
+        include = self.settings.rule(repo["full_name"]).get(
+            "include_prerelease", self.settings.include_prerelease
+        )
         for release in entries:
             if release.get("draft") or not release.get("published_at"):
                 continue
             published = release["published_at"]
             _date(published)
             identity = f"{_id(release)}:{published}"
-            if old is not None and identity not in seen:
+            # 预发布版本仍记入基线，之后调整开关不会补发历史版本。
+            if (
+                old is not None
+                and identity not in seen
+                and (include or not release.get("prerelease"))
+            ):
                 label = "预发布" if release.get("prerelease") else "发布"
                 events.append(
                     self._event(
@@ -771,6 +830,7 @@ class GitHubClient:
                     issue.get("body", ""),
                     created,
                     f"https://github.com/{repo['full_name']}/issues/{number}",
+                    metadata={"labels": self._labels(issue), "number": number},
                 )
             )
         return state, events
@@ -829,14 +889,26 @@ class GitHubClient:
                     activity["event"],
                     created,
                     f"https://github.com/{repo['full_name']}/issues/{number}",
+                    metadata={"labels": self._labels(issue), "number": number},
                 )
             )
         return {"ids": sorted(items), "anchor": max(items) if items else None}, events
 
+    @staticmethod
+    def _labels(item: dict) -> list[str]:
+        return [
+            label["name"]
+            for label in item.get("labels") or []
+            if isinstance(label, dict) and isinstance(label.get("name"), str)
+        ]
+
     async def _collect_comments(
         self, repo: dict, old: dict | None, sampled_at: str
     ) -> tuple[dict, list[Event]]:
-        path = f"/repos/{repo['full_name']}"
+        name = repo["full_name"]
+        path = f"/repos/{name}"
+        reviews_on = self.settings.monitors(name, "reviews")
+        comments_on = self.settings.monitors(name, "comments")
         params: dict = {"sort": "created", "direction": "asc"}
         if old:
             params["since"] = old["since"]
@@ -858,17 +930,40 @@ class GitHubClient:
                 raise GitHubError("评论的 Issue 地址与仓库不一致，未推进游标")
             number = int(match[1])
             issue = await self._issue(path, number, cache)
-            if "pull_request" in issue:
+            pull = "pull_request" in issue
+            # PR 讨论评论与 Issue 评论共用端点，只保留各自已开启的类型。
+            if pull and not reviews_on or not pull and not comments_on:
                 continue
+            kind = "pull-comment" if pull else "comment"
+            user = comment.get("user")
             events.append(
                 self._event(
                     repo,
-                    "comment",
-                    f"comment:{identity}",
-                    f"Issue #{number} 新评论 {issue.get('title', '')}",
+                    kind,
+                    f"{kind}:{identity}",
+                    f"{'PR' if pull else 'Issue'} #{number} 新评论 {issue.get('title', '')}",
                     comment.get("body", ""),
                     created,
                     f"https://github.com/{repo['full_name']}/issues/{number}#issuecomment-{identity}",
+                    metadata={
+                        "labels": self._labels(issue),
+                        "number": number,
+                        "actor": user.get("login") if isinstance(user, dict) else "",
+                    },
                 )
             )
         return state, events
+
+    async def _collect_actions(
+        self, repo: dict, old: dict | None, sampled_at: str
+    ) -> tuple[dict, list[Event]]:
+        from .activities import ActivityCollector
+
+        return await ActivityCollector(self).actions(repo, old, sampled_at)
+
+    async def _collect_reviews(
+        self, repo: dict, old: dict | None, sampled_at: str
+    ) -> tuple[dict, list[Event]]:
+        from .activities import ActivityCollector
+
+        return await ActivityCollector(self).reviews(repo, old, sampled_at)

@@ -20,6 +20,7 @@ class PanelAPI:
         "issue_repositories",
         "issues",
         "issue_detail",
+        "issue_templates",
     )
     POST_ROUTES = (
         "settings",
@@ -29,6 +30,7 @@ class PanelAPI:
         "import",
         "issue_prepare",
         "issue_confirm",
+        "issue_template_render",
     )
 
     def __init__(self, service: BridgeService, web_api=None):
@@ -52,6 +54,8 @@ class PanelAPI:
             ("GET", "issue_detail"): self.issue_detail,
             ("POST", "issue_prepare"): self.issue_prepare,
             ("POST", "issue_confirm"): self.issue_confirm,
+            ("GET", "issue_templates"): self.issue_templates,
+            ("POST", "issue_template_render"): self.issue_template_render,
         }
 
     async def dispatch(self, method: str, endpoint: str):
@@ -99,7 +103,7 @@ class PanelAPI:
 
     async def events(self):
         status = self.web.request.query.get("status", "all")
-        if status not in {"all", "pending", "sent", "failed", "sending"}:
+        if status not in {"all", "pending", "sent", "failed", "sending", "digest"}:
             raise ValueError("不支持的通知状态")
         limit = self.web.request.query.get("limit", 50, type=int)
         return self.web.json_response(
@@ -184,6 +188,20 @@ class PanelAPI:
             await self.workbench.confirm(
                 data.get("draft_id"), self.web.request.username
             )
+        )
+
+    async def issue_templates(self):
+        return self.web.json_response(
+            {
+                "items": await self.workbench.templates(
+                    self.web.request.query.get("repo", "")
+                )
+            }
+        )
+
+    async def issue_template_render(self):
+        return self.web.json_response(
+            await self.workbench.render_template(await self.payload())
         )
 
     async def import_legacy(self):

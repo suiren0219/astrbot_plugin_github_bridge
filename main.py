@@ -24,7 +24,11 @@ HELP = """GitHub Bridge · 管理员私聊
 /gh config — 查看脱敏配置
 /gh logs — 查看最近失败记录
 /gh baseline 仓库 确认 — 暂停后重建单仓库基线（跳过未抓取历史）
+/gh issue 链接或 仓库#编号 — 查看本人仓库的 Issue
+/gh templates 仓库 — 列出仓库的 Issue 模板
+/gh new 仓库 模板 | 标题 | 补充说明 — 按模板生成 issue 草稿
 /gh bug 仓库 | 标题 | 正文 — 创建 issue 草稿
+/gh reply 链接或 仓库#编号 | 评论内容 — 生成 Issue 评论草稿
 /gh fromgroup 群号 仓库 | 标题 | 补充说明 — 将最近 20 条群文本放入草稿
 /gh confirm 草稿码 — 确认发布到 GitHub
 /gh cancel 草稿码 — 取消草稿
@@ -131,7 +135,13 @@ class GitHubBridge(Star):
                 reply = (
                     f"GitHub Bridge v{status['version']}\n"
                     f"状态：{'检查中' if status['running'] else '已启用' if status['enabled'] else '已暂停'}\n"
-                    f"仓库：{counts['repositories']} · 待推：{counts['pending']} · 成功：{counts['sent']} · 失败：{counts['failed']}\n"
+                    f"仓库：{counts['repositories']} · 待推：{counts['pending']}"
+                    + (
+                        f" · 日报待发：{counts['digest']}"
+                        if counts.get("digest")
+                        else ""
+                    )
+                    + f" · 成功：{counts['sent']} · 失败：{counts['failed']}\n"
                     f"运行：{int((time.time() - self.started) / 60)} 分钟 · 周期：{status['poll_interval']} 秒\n"
                     f"目标：{status['target_umo']}\n"
                     f"最近错误：{status['last_error'] or '无'}"
@@ -184,6 +194,63 @@ class GitHubBridge(Star):
                 )
                 if self.service.last_error:
                     reply += f"\n本轮检查：{self.service.last_error}"
+            elif command == "issue":
+                repo, number = self.service.parse_issue_ref(rest)
+                reply = self._issue_text(await self.service.view_issue(repo, number))
+            elif command == "templates":
+                repo = rest.split(maxsplit=1)[0].strip() if rest else ""
+                if not repo:
+                    raise ValueError("格式：/gh templates 仓库")
+                items = await self.service.templates(repo)
+                reply = f"{repo} 的 Issue 模板\n" + (
+                    "\n".join(
+                        f"· {item['name']}（{item['file']}）"
+                        + (f"\n  暂不可用：{item['error']}" if item["error"] else "")
+                        for item in items
+                    )
+                    or "未配置模板，可直接使用 /gh bug"
+                )
+            elif command == "new":
+                fields = [field.strip() for field in rest.split("|", 2)]
+                if len(fields) != 3:
+                    raise ValueError("格式：/gh new 仓库 模板 | 标题 | 补充说明")
+                source, title, body = fields
+                parts = source.split()
+                if len(parts) != 2:
+                    raise ValueError(
+                        "请填写 仓库 模板，例如 /gh new demo-app bug | 标题 | 说明"
+                    )
+                repo, choice = parts
+                if "/" not in repo:
+                    repo = f"{self.service.settings.value.github_owner}/{repo}"
+                filename = await self.service.resolve_template(repo, choice)
+                rendered = await self.service.render_template(
+                    repo, filename, title, body
+                )
+                draft = self.drafts.create(
+                    sender, repo, rendered["title"], rendered["body"]
+                )
+                pending = (
+                    f"仍需补充的必填项：{'、'.join(rendered['missing'])}\n"
+                    if rendered["missing"]
+                    else ""
+                )
+                reply = f"Issue 草稿 · 模板 {filename}\n标题：{draft.title}\n\n{draft.body}\n\n{pending}将公开或提交到目标仓库，请核对上述完整内容。\n确认：/gh confirm {draft.code}\n取消：/gh cancel {draft.code}\n15 分钟后失效；尚未向 GitHub 发送。"
+            elif command == "reply":
+                target, separator, content = rest.partition("|")
+                if not separator or not content.strip():
+                    raise ValueError("格式：/gh reply 链接或 仓库#编号 | 评论内容")
+                repo, number = self.service.parse_issue_ref(target)
+                issue = await self.service.view_issue(repo, number)
+                draft = self.drafts.create(
+                    sender,
+                    repo,
+                    issue["title"],
+                    content,
+                    action="comment",
+                    number=number,
+                )
+                reply = f"评论草稿 · {repo}#{number} {draft.title}\n\n{draft.body}\n\n将发布到该 Issue，请核对完整内容。\n确认：/gh confirm {draft.code}\n取消：/gh cancel {draft.code}\n15 分钟后失效；尚未向 GitHub 发送。"
             elif command in {"bug", "fromgroup"}:
                 fields = [field.strip() for field in rest.split("|", 2)]
                 if len(fields) != 3:
@@ -211,12 +278,22 @@ class GitHubBridge(Star):
             elif command == "confirm":
                 draft = self.drafts.pop(rest, sender)
                 try:
-                    issue = await self.service.create_issue(
-                        draft.repo, draft.title, draft.body
-                    )
-                    reply = f"Issue 已创建：{issue['html_url']}"
+                    if draft.action == "comment":
+                        comment = await self.service.create_comment(
+                            draft.repo, draft.number, draft.body
+                        )
+                        reply = f"评论已发布：{comment['html_url']}"
+                    else:
+                        issue = await self.service.create_issue(
+                            draft.repo, draft.title, draft.body
+                        )
+                        reply = f"Issue 已创建：{issue['html_url']}"
                 except Exception:
                     # 网络超时有可能 GitHub 已受理，不自动重放同一写请求。
+                    if draft.action == "comment":
+                        raise ValueError(
+                            "提交未能确认成功。请先到该 Issue 核对评论是否已发布；本草稿已失效。"
+                        ) from None
                     raise ValueError(
                         "提交未能确认成功。请先检查仓库是否已创建同标题 issue，再重新生成草稿；本草稿已失效。"
                     ) from None
@@ -230,6 +307,21 @@ class GitHubBridge(Star):
             yield event.plain_result(self.service.safe_error(exc))
         finally:
             event.stop_event()
+
+    @staticmethod
+    def _issue_text(issue: dict) -> str:
+        body = issue["body"].strip()
+        more = (
+            f"\n…（正文共 {len(body)} 字，评论 {issue['comments']} 条）"
+            if len(body) > 800 or issue["comments"]
+            else ""
+        )
+        return (
+            f"{issue['html_url']}\n[{issue['state']}] {issue['title']}\n"
+            f"作者：{issue['author'] or '未知'} · 标签："
+            + ("、".join(label["name"] for label in issue["labels"]) or "无")
+            + f"\n\n{body[:800]}{more}"
+        )
 
     async def _group_history(self, event: AstrMessageEvent, group_id: int) -> str:
         bot = getattr(event, "bot", None)

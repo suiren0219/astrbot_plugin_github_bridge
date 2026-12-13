@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from .rules import parse_rules
 from .settings_migration import SETTINGS_SCHEMA_VERSION, clear_legacy_presets
 
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -26,6 +27,13 @@ class Settings:
     monitor_pull_requests: bool = True
     monitor_issues: bool = True
     monitor_metadata: bool = True
+    monitor_actions: bool = False
+    monitor_pr_reviews: bool = False
+    include_prerelease: bool = True
+    repository_rules: str = ""
+    digest_enabled: bool = False
+    digest_hour: int = 9
+    digest_utc_offset: int = 8
     issue_repositories: str = ""
     excluded_repositories: str = ""
     request_timeout: int = 25
@@ -54,6 +62,8 @@ class Settings:
             ("request_timeout", 5, 120),
             ("max_pages", 1, 100),
             ("ai_summary_timeout", 3, 60),
+            ("digest_hour", 0, 23),
+            ("digest_utc_offset", -12, 14),
         ):
             value = getattr(self, key)
             if type(value) is not int or not lo <= value <= hi:
@@ -65,6 +75,10 @@ class Settings:
             "monitor_pull_requests",
             "monitor_issues",
             "monitor_metadata",
+            "monitor_actions",
+            "monitor_pr_reviews",
+            "include_prerelease",
+            "digest_enabled",
             "ai_summary_enabled",
             "ai_summary_private",
         ):
@@ -79,6 +93,12 @@ class Settings:
             value = getattr(self, key)
             if not isinstance(value, str) or len(value) > 4096:
                 raise ValueError(f"{key} 格式不正确或过长")
+        if (
+            not isinstance(self.repository_rules, str)
+            or len(self.repository_rules) > 32768
+        ):
+            raise ValueError("仓库规则必须为最多 32 KiB 的 JSON 文本")
+        parse_rules(self.repository_rules, self.github_owner)
         if self.enabled and not self.github_owner:
             raise ValueError("启用监控前请填写自己的 GitHub 用户名")
         if self.enabled and not self.github_token.strip():
@@ -112,6 +132,36 @@ class Settings:
             ):
                 return True
         return False
+
+    def rule(self, full_name: str) -> dict:
+        return dict(
+            parse_rules(self.repository_rules, self.github_owner).get(
+                full_name.casefold(), {}
+            )
+        )
+
+    def monitors(self, full_name: str, source: str) -> bool:
+        defaults = {
+            "commits": self.monitor_commits,
+            "releases": self.monitor_releases,
+            "pulls": self.monitor_pull_requests,
+            "issues": self.monitor_issues,
+            "issue_events": self.monitor_issues,
+            "comments": self.monitor_issues,
+            "actions": self.monitor_actions,
+            "reviews": self.monitor_pr_reviews,
+            "metadata": self.monitor_metadata,
+        }
+        types = {
+            "pulls": "pull_requests",
+            "issue_events": "issues",
+            "comments": "issues",
+            "reviews": "pr_reviews",
+        }
+        events = self.rule(full_name).get("events")
+        return (
+            defaults[source] if events is None else types.get(source, source) in events
+        )
 
     def excludes(self, full_name: str) -> bool:
         exclusions = {
