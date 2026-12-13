@@ -112,6 +112,50 @@ class EventFormatTests(unittest.TestCase):
                     f"[GitHub · {label}]\n{event['repo']}\n说明\n说明\n详细内容\n{event['url']}",
                 )
 
+    def test_pr_summary_replaces_technical_fields_and_long_description(self):
+        body = (
+            f"head SHA: {'a' * 40}\nbase SHA: {'b' * 40}\n"
+            "状态: open；草稿: False\n" + "冗长描述" * 300
+        )
+        event = self.event("更新代码 PR #7 修复导入", body, "pull-request")
+        event["url"] = "https://github.com/test-owner/demo/pull/7"
+        original = event.copy()
+        message = BridgeService.format_event(event, "导入函数增加空值处理。")
+        self.assertEqual(
+            message,
+            f"[GitHub · PR 更新]\n{event['repo']}\n{event['title']}\n"
+            f"\nAI 总结：导入函数增加空值处理。\n{event['url']}",
+        )
+        self.assertEqual(event, original)
+
+    def test_pr_without_summary_keeps_description_and_hides_collector_fields(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=repr(newline)):
+                body = newline.join(
+                    [
+                        f"head SHA: {'a' * 40}",
+                        f"base SHA: {'b' * 40}",
+                        "状态: closed；草稿: False",
+                        "实际修改说明",
+                    ]
+                )
+                event = self.event("合并 PR #7", body, "pull-request")
+                message = BridgeService.format_event(event)
+                self.assertIn("实际修改说明", message)
+                self.assertNotIn("SHA", message)
+                self.assertNotIn("草稿", message)
+                self.assertTrue(message.endswith(event["url"]))
+        event["body"] = "head SHA: 用户在描述中提到的字段\n保留原文"
+        self.assertIn(event["body"], BridgeService.format_event(event))
+
+    def test_metadata_summary_replaces_raw_json(self):
+        event = self.event(
+            "仓库信息变化", '{"stargazers_count":{"before":1,"after":2}}', "metadata"
+        )
+        message = BridgeService.format_event(event, "Star 数从 1 变为 2。")
+        self.assertIn("Star 数从 1 变为 2。", message)
+        self.assertNotIn("stargazers_count", message)
+
     def test_body_limit_applies_to_details_after_subject_is_removed(self):
         title = "fix: 修复通知"
         detail = "内容" * 800

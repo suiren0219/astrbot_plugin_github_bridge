@@ -43,6 +43,7 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     repoRequest: 0, listRequest: 0, detailRequest: 0, dialogRequest: 0,
     draft: null, expires: 0, attempted: false, preparing: false, confirming: false, expiryTimer: null,
     action: null, opener: null, comments: new Map(), creates: new Map(),
+    templates: new Map(), templateRequest: 0, templateApply: 0, templateBusy: false,
   };
   let ui;
 
@@ -504,6 +505,15 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     const description = el('p', 'muted');
     description.id = 'issue-write-description';
     const form = el('form', 'issue-write-form');
+    const templateSelect = el('select');
+    templateSelect.setAttribute('aria-label', 'Issue 模板');
+    const templateButton = button('套用模板', useTemplate, 'button button-quiet button-small');
+    const templateRow = el('div', 'issue-template-row');
+    templateRow.append(templateSelect, templateButton);
+    const templateHint = el('p', 'field-hint');
+    const templateField = el('div', 'field');
+    templateField.append(el('label', '', 'Issue 模板（可选）'), templateRow, templateHint);
+    templateField.hidden = true;
     const titleInput = el('input');
     titleInput.type = 'text';
     titleInput.maxLength = 256;
@@ -515,7 +525,7 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     const markdownHint = el('p', 'field-hint', '支持 Markdown 输入；预览按纯文本显示，不渲染格式。正文最多 60000 字符。');
     const prepare = el('button', 'button button-primary', '预览并核对');
     prepare.type = 'submit';
-    form.append(titleField, bodyField, markdownHint, prepare);
+    form.append(templateField, titleField, bodyField, markdownHint, prepare);
     const preview = el('div', 'issue-preview');
     preview.hidden = true;
     const error = el('p', 'inline-error');
@@ -538,7 +548,8 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     dialog.append(heading, description, form, preview, error, footer);
     document.body.append(dialog);
     Object.assign(ui, { write: { dialog, title, close, description, form, titleInput, titleField,
-      bodyInput, bodyField, prepare, preview, error, footer, expiry, edit, confirm } });
+      bodyInput, bodyField, prepare, preview, error, footer, expiry, edit, confirm,
+      templateField, templateSelect, templateButton, templateHint } });
     titleInput.addEventListener('input', saveCreateDraft);
     bodyInput.addEventListener('input', saveCreateDraft);
     form.addEventListener('submit', (event) => { event.preventDefault(); prepareWrite(); });
@@ -548,6 +559,8 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     });
     dialog.addEventListener('close', () => {
       ++s.dialogRequest;
+      ++s.templateApply;
+      s.templateBusy = false;
       invalidateDraft();
       s.preparing = false;
       s.attempted = false;
@@ -606,9 +619,88 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     w.prepare.disabled = false;
     w.prepare.textContent = '预览并核对';
     w.dialog.showModal();
+    w.templateField.hidden = action !== 'create';
+    if (action !== 'create') {
+      w.templateHint.textContent = '';
+    } else {
+      renderTemplates();
+      loadTemplates();
+    }
     if (action === 'state') prepareWrite();
     else if (action === 'comment') prepareWrite();
     else w.titleInput.focus();
+  }
+
+  // 模板只是辅助：读取或套用失败都不影响直接填写并预览。
+  async function loadTemplates() {
+    const repo = s.repo;
+    if (!repo || s.templates.has(repo)) return;
+    const request = ++s.templateRequest;
+    ui.write.templateField.hidden = false;
+    ui.write.templateHint.textContent = '正在读取仓库的 Issue 模板…';
+    try {
+      const data = await apiGet(`issue_templates?${new URLSearchParams({ repo })}`);
+      if (request !== s.templateRequest || s.action?.action !== 'create' || s.action.repo !== repo) return;
+      const items = Array.isArray(data?.items) ? data.items : [];
+      s.templates.set(repo, { items: items.filter((item) => item && typeof item.file === 'string' && typeof item.name === 'string'), error: '' });
+    } catch (error) {
+      if (request !== s.templateRequest || s.action?.action !== 'create' || s.action.repo !== repo) return;
+      s.templates.set(repo, { items: [], error: message(error) });
+    }
+    renderTemplates();
+  }
+
+  function renderTemplates() {
+    const w = ui.write;
+    const entry = s.templates.get(s.repo);
+    const items = entry?.items || [];
+    w.templateField.hidden = s.action?.action !== 'create' || (!items.length && !entry?.error);
+    w.templateSelect.replaceChildren();
+    items.forEach((item) => {
+      const option = el('option', '', item.error ? `${item.name}（暂不可用）` : item.description ? `${item.name} · ${item.description}` : item.name);
+      option.value = item.file;
+      option.disabled = Boolean(item.error);
+      w.templateSelect.append(option);
+    });
+    w.templateButton.disabled = !items.some((item) => !item.error);
+    w.templateHint.textContent = entry?.error
+      ? `模板读取失败：${entry.error}。可直接填写标题和正文。`
+      : items.length ? '先写标题和说明，再套用模板：标题会带上模板前缀，说明会放进模板正文。' : '';
+  }
+
+  async function useTemplate() {
+    const w = ui.write;
+    const file = w.templateSelect.value;
+    const repo = s.repo;
+    if (!file || !s.action || s.action.action !== 'create' || s.templateBusy) return;
+    if (!w.titleInput.value.trim()) {
+      w.templateHint.textContent = '请先填写问题标题，再套用模板。';
+      w.titleInput.focus();
+      return;
+    }
+    const request = ++s.templateApply;
+    s.templateBusy = true;
+    w.templateButton.disabled = true;
+    w.templateHint.textContent = '正在生成模板正文…';
+    try {
+      const data = await apiPost('issue_template_render', { repo, file, title: w.titleInput.value.trim(), body: w.bodyInput.value });
+      if (request !== s.templateApply || s.action?.action !== 'create' || !w.dialog.open) return;
+      if (typeof data?.title !== 'string' || typeof data?.body !== 'string') throw new Error('模板返回格式不正确');
+      w.titleInput.value = data.title;
+      w.bodyInput.value = data.body;
+      saveCreateDraft();
+      const name = ((s.templates.get(repo)?.items) || []).find((item) => item.file === file)?.name || file;
+      const missing = Array.isArray(data.missing) ? data.missing.filter((item) => typeof item === 'string' && item) : [];
+      w.templateHint.textContent = missing.length
+        ? `已套用「${name}」。仍需补充的必填项：${missing.join('、')}。`
+        : `已套用「${name}」，请核对正文后预览。`;
+    } catch (error) {
+      if (request !== s.templateApply || !w.dialog.open) return;
+      w.templateHint.textContent = `套用失败：${message(error)}。已填写的内容未被修改。`;
+    } finally {
+      s.templateBusy = false;
+      if (request === s.templateApply) w.templateButton.disabled = !((s.templates.get(repo)?.items) || []).some((item) => !item.error);
+    }
   }
 
   function showWriteError(text) {
@@ -738,6 +830,9 @@ export function createIssueWorkspace({ root, apiGet, apiPost, getSettings, getPr
     const previous = s.configKey;
     s.configKey = key;
     s.loaded = false;
+    // 允许列表或账号变化后，模板的可用性需要重新确认。
+    s.templates.clear();
+    ++s.templateRequest;
     if (s.mounted) {
       renderPermission();
       if (ui.write.dialog.open && !s.confirming) closeDialog();

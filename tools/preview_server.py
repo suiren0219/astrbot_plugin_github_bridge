@@ -123,6 +123,7 @@ class PreviewServer:
                 web.get("/view/style.css", self.asset),
                 web.get("/view/app.js", self.asset),
                 web.get("/view/issues.js", self.asset),
+                web.get("/view/import_files.js", self.asset),
                 web.get("/bridge.js", self.bridge),
                 web.route("*", "/api/{endpoint}", self.dispatch),
             ]

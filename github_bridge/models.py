@@ -14,9 +14,11 @@ class Event:
     url: str
     occurred_at: str
     legacy_keys: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class Observation:
     snapshot: dict[str, Any]
     events: list[Event] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)

@@ -6,6 +6,14 @@ from unittest.mock import AsyncMock, Mock
 from github_bridge.panel import MAX_BODY_BYTES, PanelAPI
 
 
+class Query(dict):
+    """模拟 aiohttp 的查询参数：get 可带类型转换。"""
+
+    def get(self, key, default=None, type=None):  # noqa: A002
+        value = super().get(key, default)
+        return type(value) if type is not None and value is not None else value
+
+
 class PanelTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.request = SimpleNamespace(
@@ -65,3 +73,44 @@ class PanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 400)
         self.assertIn("私聊目标", body["error"])
         self.service.store.import_records.assert_not_called()
+
+    async def test_template_endpoints_pass_repo_and_payload_to_workbench(self):
+        self.request.query = Query(repo="owner/demo")
+        self.panel.workbench.templates = AsyncMock(return_value=[{"file": "bug.md"}])
+        status, body = await self.panel.dispatch("GET", "issue_templates")
+        self.assertEqual((status, body), (200, {"items": [{"file": "bug.md"}]}))
+        self.panel.workbench.templates.assert_awaited_once_with("owner/demo")
+        payload = {
+            "repo": "owner/demo",
+            "file": "bug.md",
+            "title": "标题",
+            "body": "说明",
+        }
+        self.request.body.return_value = json.dumps(payload).encode()
+        self.panel.workbench.render_template = AsyncMock(
+            return_value={"title": "标题", "body": "正文", "missing": []}
+        )
+        status, body = await self.panel.dispatch("POST", "issue_template_render")
+        self.assertEqual((status, body["missing"]), (200, []))
+        self.panel.workbench.render_template.assert_awaited_once_with(payload)
+        # 未登录时两个接口都不触达业务层。
+        self.panel.workbench.templates.reset_mock()
+        self.panel.workbench.render_template.reset_mock()
+        self.request.username = None
+        self.assertEqual((await self.panel.dispatch("GET", "issue_templates"))[0], 401)
+        self.assertEqual(
+            (await self.panel.dispatch("POST", "issue_template_render"))[0], 401
+        )
+        self.panel.workbench.templates.assert_not_awaited()
+        self.panel.workbench.render_template.assert_not_awaited()
+
+    async def test_events_filter_accepts_digest_queue(self):
+        self.service.settings.value.identity = "admin"
+        self.service.store.events = Mock(return_value=[])
+        self.request.query = Query(status="digest", limit=50)
+        status, _ = await self.panel.dispatch("GET", "events")
+        self.assertEqual(status, 200)
+        self.service.store.events.assert_called_once_with("admin", "digest", 50)
+        self.request.query = Query(status="unknown", limit=50)
+        self.assertEqual((await self.panel.dispatch("GET", "events"))[0], 400)
+        self.service.store.events.assert_called_once()

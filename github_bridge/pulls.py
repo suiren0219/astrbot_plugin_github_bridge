@@ -196,6 +196,11 @@ class PullRequests:
                 description, _ = self._text(pull.get("body") or "", 1200)
                 title, _ = self._text(pull.get("title", ""), 200)
                 digest = _digest({"revision": revision, "pull": item})[:24]
+                labels = [
+                    label["name"]
+                    for label in pull.get("labels") or []
+                    if isinstance(label, dict) and isinstance(label.get("name"), str)
+                ]
                 events.append(
                     self.client._event(
                         repo,
@@ -207,6 +212,7 @@ class PullRequests:
                         f"状态: {item['state']}；草稿: {item['draft']}\n{description}",
                         item["updated_at"],
                         f"https://github.com/{name}/pull/{number}",
+                        metadata={"labels": labels, "number": number},
                     )
                 )
         return state, events

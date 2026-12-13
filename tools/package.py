@@ -15,6 +15,7 @@ EXCLUDE_PARTS = {
     ".github",
     ".git",
     ".local",
+    ".mimosa",
     ".secrets",
     ".venv",
     "dist",

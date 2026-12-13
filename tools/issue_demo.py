@@ -2,11 +2,42 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from github_bridge.github import GitHubClient
+from github_bridge.github import GitHubClient, GitHubError
+
+TEMPLATE_DIRECTORY = [".github", "ISSUE_TEMPLATE"]
+TEMPLATES = {
+    "demo-app": {
+        "bug.md": (
+            "---\nname: 缺陷报告\nabout: 报告一个可以复现的问题\n"
+            'title: "[Bug]: "\nlabels: bug\n---\n\n'
+            "## 复现步骤\n\n（请填写）\n\n## 期望行为\n\n（请填写）\n"
+        ),
+        "feature.yml": (
+            "name: 功能建议\ndescription: 提出一个新想法\n"
+            'title: "[Feature]: "\nlabels: ["enhancement"]\nbody:\n'
+            "  - type: textarea\n    id: idea\n    attributes:\n      label: 想法\n"
+            "      description: 想解决什么问题？\n    validations:\n      required: true\n"
+            "  - type: dropdown\n    id: scope\n    attributes:\n      label: 影响范围\n"
+            "      options:\n        - 界面\n        - 后端\n    validations:\n"
+            "      required: true\n"
+        ),
+    }
+}
+
+
+def contents(text: str) -> dict:
+    raw = text.encode("utf-8")
+    return {
+        "type": "file",
+        "encoding": "base64",
+        "content": base64.b64encode(raw).decode(),
+        "size": len(raw),
+    }
 
 
 def now():
@@ -20,10 +51,12 @@ class DemoIssueAPI:
     _safe = GitHubClient._safe
     issue_data: dict = {}
     comment_data: dict = {}
+    template_data: dict = {}
 
     @classmethod
     def reset_issues(cls):
         stamp = now()
+        cls.template_data = copy.deepcopy(TEMPLATES)
         cls.issue_data = {
             "demo-app": [
                 {
@@ -85,6 +118,16 @@ class DemoIssueAPI:
         if len(segments) == 3:
             return copy.deepcopy(repo), {}
         name = repo["full_name"].split("/", 1)[1]
+        if segments[3] == "contents":
+            files = self.template_data.get(name, {})
+            if segments[4:6] == TEMPLATE_DIRECTORY:
+                if method != "GET":
+                    raise ValueError("演示 API 仅支持读取")
+                if len(segments) == 6:
+                    return [{"name": key, "type": "file"} for key in files], {}
+                if len(segments) == 7 and segments[6] in files:
+                    return contents(files[segments[6]]), {}
+            raise GitHubError("演示仓库中没有这个路径", status=404)
         if segments[3] != "issues":
             raise ValueError("演示 API 仅支持 Issue")
         items = self.issue_data.setdefault(name, [])

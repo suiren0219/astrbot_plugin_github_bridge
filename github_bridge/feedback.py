@@ -15,13 +15,23 @@ class Draft:
     title: str
     body: str
     expires: float
+    action: str = "create"
+    number: int = 0
 
 
 class Drafts:
     def __init__(self):
         self.items: dict[str, Draft] = {}
 
-    def create(self, sender: str, repo: str, title: str, body: str) -> Draft:
+    def create(
+        self,
+        sender: str,
+        repo: str,
+        title: str,
+        body: str,
+        action: str = "create",
+        number: int = 0,
+    ) -> Draft:
         self.items = {
             key: draft
             for key, draft in self.items.items()
@@ -44,6 +54,8 @@ class Drafts:
             redact(title.strip()),
             redact(body.strip()),
             time.time() + 900,
+            action,
+            number,
         )
         self.items[code] = draft
         return draft

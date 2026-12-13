@@ -6,6 +6,9 @@ from typing import Any
 
 from .github import GitHubError
 
+MAX_COMMENT_BODY_BYTES = 512 * 1024
+MAX_PREVIEW_COMMENTS = 500
+
 
 class IssueGateway:
     def __init__(self, client, write_guard=None):
@@ -152,21 +155,42 @@ class IssueGateway:
             + "?per_page=100"
         )
         comments = []
-        # 详情只预览前 500 条评论，超过时明确提示并提供 GitHub 链接。
+        comment_body_bytes = 0
+        comments_truncated = False
+        # 限制预览总正文体积；超限后保留完整评论和 GitHub 原始链接。
         for _ in range(min(self.settings.max_pages, 5)):
             raw, headers = await self.client._request("GET", url)
             if not isinstance(raw, list) or any(
                 not isinstance(item, dict) for item in raw
             ):
                 raise GitHubError("GitHub 返回的评论列表无效")
-            comments.extend(self.comment(item, repo, number) for item in raw)
-            url = self.client._next(headers.get("link", ""), url)
+            next_url = self.client._next(headers.get("link", ""), url)
+            for item in raw:
+                if len(comments) >= MAX_PREVIEW_COMMENTS:
+                    comments_truncated = True
+                    break
+                normalized = self.comment(item, repo, number)
+                body_bytes = len(normalized["body"].encode("utf-8"))
+                if comment_body_bytes + body_bytes > MAX_COMMENT_BODY_BYTES:
+                    comments_truncated = True
+                    break
+                comments.append(normalized)
+                comment_body_bytes += body_bytes
+            if comments_truncated:
+                break
+            url = next_url
             if url is None:
+                break
+            if (
+                len(comments) >= MAX_PREVIEW_COMMENTS
+                or comment_body_bytes >= MAX_COMMENT_BODY_BYTES
+            ):
+                comments_truncated = True
                 break
         return {
             "issue": issue,
             "comments": comments,
-            "comments_truncated": url is not None,
+            "comments_truncated": comments_truncated or url is not None,
             "can_write": self.can_write(metadata),
             "repo": repo,
         }
@@ -198,4 +222,6 @@ class IssueGateway:
         issue = self.issue(raw, repo)
         if issue["number"] != number:
             raise GitHubError("GitHub 返回的 Issue 编号不匹配")
+        if issue["state"] != state:
+            raise GitHubError("GitHub 返回的 Issue 状态不匹配")
         return issue

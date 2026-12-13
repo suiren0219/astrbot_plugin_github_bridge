@@ -1,4 +1,5 @@
 import { createIssueWorkspace } from './issues.js';
+import { IMPORT_FILE_LIMIT, createImportFileReaders } from './import_files.js';
 
 (() => {
   'use strict';
@@ -32,18 +33,16 @@ import { createIssueWorkspace } from './issues.js';
     repositoriesLoading: false,
     eventsLoading: false,
     settingsLoading: false,
-    importGeneration: 0,
-    importFiles: { sent: null, failed: null },
+    importRevision: 0,
     theme: 'system',
     mediaQuery: null,
   };
 
   const PAGES = ['overview', 'repositories', 'events', 'settings', 'issues'];
-  const EVENT_STATUSES = ['all', 'pending', 'sent', 'failed'];
+  const EVENT_STATUSES = ['all', 'pending', 'sent', 'failed', 'digest'];
   const REPO_FILTERS = ['all', 'private', 'archived', 'error'];
   const THEME_CHOICES = ['system', 'light', 'dark', 'amoled'];
   const THEME_STORAGE_KEY = 'github-bridge-theme';
-  const IMPORT_FILE_LIMIT = 512 * 1024;
   const IMPORT_TOTAL_LIMIT = 2 * 1024 * 1024;
 
   const PAGE_LABELS = { overview: '总览', repositories: '仓库', events: '推送', settings: '设置', issues: '问题' };
@@ -87,6 +86,9 @@ import { createIssueWorkspace } from './issues.js';
     'pull-request': { label: 'PR 更新', icon: 'i-commit', className: 'commit' },
     comment: { label: '评论', icon: 'i-chat', className: 'issue' },
     'issue-comment': { label: 'Issue 评论', icon: 'i-chat', className: 'issue' },
+    'pull-comment': { label: 'PR 评论', icon: 'i-chat', className: 'issue' },
+    'pull-review': { label: 'PR 评审', icon: 'i-chat', className: 'issue' },
+    workflow: { label: 'CI 构建', icon: 'i-activity', className: 'metadata' },
     legacy: { label: '旧记录', icon: 'i-import', className: 'metadata' },
     metadata: { label: '仓库信息', icon: 'i-repo', className: 'metadata' },
     repo: { label: '仓库信息', icon: 'i-repo', className: 'metadata' },
@@ -95,6 +97,8 @@ import { createIssueWorkspace } from './issues.js';
     pending: { label: '待推送', className: 'tag-amber', dot: 'dot-amber' },
     sent: { label: '已送达', className: 'tag-green', dot: '' },
     failed: { label: '失败', className: 'tag-red', dot: 'dot-red' },
+    digest: { label: '日报待发', className: 'tag-purple', dot: '' },
+    sending: { label: '发送中', className: 'tag-amber', dot: 'dot-amber' },
   };
 
   class ApiError extends Error {
@@ -914,7 +918,7 @@ import { createIssueWorkspace } from './issues.js';
   function applySettings(settings, preserveDraft = false) {
     if (!settings || typeof settings !== 'object') return;
     const dirty = preserveDraft && state.settingsDirty;
-    const draft = dirty ? Object.fromEntries($$('#settings-form input').map((input) => [input.id, input.value])) : null;
+    const draft = dirty ? Object.fromEntries($$('#settings-form input, #settings-form textarea').map((input) => [input.id, input.value])) : null;
     const publicSettings = { ...settings };
     delete publicSettings.github_token;
     state.settings = publicSettings;
@@ -935,6 +939,9 @@ import { createIssueWorkspace } from './issues.js';
       'max-pages': settings.max_pages,
       'summary-provider': settings.ai_summary_provider_id,
       'summary-timeout': settings.ai_summary_timeout,
+      'digest-hour': settings.digest_hour,
+      'digest-offset': settings.digest_utc_offset,
+      'repository-rules': settings.repository_rules,
     };
     Object.entries(values).forEach(([id, value]) => {
       const element = $(`#${id}`);
@@ -953,7 +960,7 @@ import { createIssueWorkspace } from './issues.js';
     }
     const token = $('#github-token');
     if (token) token.value = '';
-    ['enabled', 'monitor_commits', 'monitor_releases', 'monitor_pull_requests', 'monitor_issues', 'monitor_metadata', 'ai_summary_enabled', 'ai_summary_private'].forEach((key) => {
+    ['enabled', 'monitor_commits', 'monitor_releases', 'monitor_pull_requests', 'monitor_issues', 'monitor_metadata', 'monitor_actions', 'monitor_pr_reviews', 'include_prerelease', 'digest_enabled', 'ai_summary_enabled', 'ai_summary_private'].forEach((key) => {
       $$(`[data-setting-toggle="${key}"]`).forEach((button) => setSwitch(button, asBoolean(settings[key]), false));
     });
     if (draft) Object.entries(draft).forEach(([id, value]) => { document.getElementById(id).value = value; });
@@ -1027,6 +1034,13 @@ import { createIssueWorkspace } from './issues.js';
       monitor_pull_requests: Boolean(state.settings && state.settings.monitor_pull_requests),
       monitor_issues: Boolean(state.settings && state.settings.monitor_issues),
       monitor_metadata: Boolean(state.settings && state.settings.monitor_metadata),
+      monitor_actions: Boolean(state.settings && state.settings.monitor_actions),
+      monitor_pr_reviews: Boolean(state.settings && state.settings.monitor_pr_reviews),
+      include_prerelease: state.settings ? state.settings.include_prerelease !== false : true,
+      digest_enabled: Boolean(state.settings && state.settings.digest_enabled),
+      digest_hour: Number.parseInt($('#digest-hour').value, 10),
+      digest_utc_offset: Number.parseInt($('#digest-offset').value, 10),
+      repository_rules: $('#repository-rules').value.trim(),
       issue_repositories: $('#issue-repositories').value.trim(),
       excluded_repositories: $('#excluded-repositories').value.trim(),
       request_timeout: Number.parseInt($('#request-timeout').value, 10),
@@ -1051,9 +1065,21 @@ import { createIssueWorkspace } from './issues.js';
       ['request_timeout', 5, 120],
       ['max_pages', 1, 100],
       ['ai_summary_timeout', 3, 60],
+      ['digest_hour', 0, 23],
+      ['digest_utc_offset', -12, 14],
     ];
     for (const [key, minimum, maximum] of numericRules) {
       if (!Number.isInteger(patch[key]) || patch[key] < minimum || patch[key] > maximum) return `${key} 不在允许范围内。`;
+    }
+    // 规则在保存前先做一次本地检查，避免整份配置因 JSON 写错而被拒绝。
+    if (patch.repository_rules) {
+      let rules = null;
+      try { rules = JSON.parse(patch.repository_rules); } catch (_error) { return '仓库规则不是有效的 JSON。'; }
+      if (!rules || typeof rules !== 'object' || Array.isArray(rules)) return '仓库规则须是以仓库名为键的 JSON 对象。';
+      for (const [name, rule] of Object.entries(rules)) {
+        if (!/^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)?$/.test(name)) return `仓库规则的键“${name}”不是有效的仓库名。`;
+        if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return `仓库“${name}”的规则须是 JSON 对象。`;
+      }
     }
     return '';
   }
@@ -1141,6 +1167,10 @@ import { createIssueWorkspace } from './issues.js';
       monitor_pull_requests: 'PR 更新监控',
       monitor_issues: 'Issue 监控',
       monitor_metadata: '仓库信息监控',
+      monitor_actions: 'CI 构建监控',
+      monitor_pr_reviews: 'PR 评论与评审监控',
+      include_prerelease: '预发布版本通知',
+      digest_enabled: '每日日报',
       ai_summary_enabled: 'AI 总结',
       ai_summary_private: '私有内容总结',
     }[key] || '设置';
@@ -1375,20 +1405,21 @@ import { createIssueWorkspace } from './issues.js';
     }
   }
 
-  function resetImportDialog() {
-    const form = $('#import-form');
-    if (form) form.reset();
-    ['sent', 'failed'].forEach((type) => {
-      const stateElement = $(`#import-${type}-file-state`);
-      text(stateElement, '可粘贴或选择文件，每份最多 512 KiB，总请求小于 2 MiB。');
-      const clearButton = $(`[data-clear-import="${type}"]`);
-      if (clearButton) clearButton.hidden = true;
-    });
+  const importFiles = createImportFileReaders($('#import-form'), importChanged);
+
+  function importChanged() {
+    state.importRevision += 1;
     $('#import-error').hidden = true;
-    text($('#import-error'), '');
     $('#import-result').hidden = true;
-    clear($('#import-result'));
     updateImportSubmit();
+  }
+
+  function resetImportDialog() {
+    importFiles.reset();
+    $('#import-form').reset();
+    text($('#import-error'), '');
+    clear($('#import-result'));
+    importChanged();
   }
 
   function openImportDialog() {
@@ -1401,63 +1432,26 @@ import { createIssueWorkspace } from './issues.js';
 
   function closeImportDialog() {
     const dialog = $('#import-dialog');
+    resetImportDialog();
     if (typeof dialog.close === 'function' && dialog.open) dialog.close();
     else dialog.removeAttribute('open');
   }
 
-  function importTextBytes(type) {
-    const value = $(`#import-${type}`)?.value || '';
-    return new TextEncoder().encode(value).byteLength;
-  }
-
   function importSizeError() {
-    if (importTextBytes('sent') > IMPORT_FILE_LIMIT) return '已发送记录内容不能超过 512 KiB。';
-    if (importTextBytes('failed') > IMPORT_FILE_LIMIT) return '失败记录内容不能超过 512 KiB。';
-    if (importTextBytes('sent') + importTextBytes('failed') >= IMPORT_TOTAL_LIMIT - 1024) return '两份记录合计过大，请保持提交请求小于 2 MiB。';
+    const encoder = new TextEncoder();
+    if (encoder.encode($('#import-sent').value).byteLength > IMPORT_FILE_LIMIT) return '已发送记录内容不能超过 512 KiB。';
+    if (encoder.encode($('#import-failed').value).byteLength > IMPORT_FILE_LIMIT) return '失败记录内容不能超过 512 KiB。';
     return '';
   }
 
   function updateImportSubmit() {
-    const sent = $('#import-sent');
-    const failed = $('#import-failed');
-    const button = $('#import-submit');
-    const hasInput = Boolean((sent && sent.value.trim()) || (failed && failed.value.trim()));
-    if (button) button.disabled = !hasInput || Boolean(importSizeError()) || state.importing;
-  }
-
-  function setImportFileState(type, message, showClear) {
-    text($(`#import-${type}-file-state`), message);
-    const clearButton = $(`[data-clear-import="${type}"]`);
-    if (clearButton) clearButton.hidden = !showClear;
-  }
-
-  function readImportFile(type, file) {
-    if (!file) return;
-    state.importFiles[type] = file;
-    if (file.size > IMPORT_FILE_LIMIT) {
-      setImportFileState(type, '文件超过 512 KiB，未读取。', false);
-      toast('单个导入文件不能超过 512 KiB', 'error');
-      return;
+    const hasInput = Boolean($('#import-sent').value.trim() || $('#import-failed').value.trim());
+    const sizeError = importSizeError();
+    if (sizeError) {
+      text($('#import-error'), sizeError);
+      $('#import-error').hidden = false;
     }
-    const otherType = type === 'sent' ? 'failed' : 'sent';
-    if (file.size + (state.importFiles[otherType]?.size || 0) > IMPORT_TOTAL_LIMIT) {
-      setImportFileState(type, '两份文件合计超过 2 MiB，未读取。', false);
-      toast('两份导入文件合计不能达到 2 MiB', 'error');
-      return;
-    }
-    const reader = new FileReader();
-    setImportFileState(type, '正在读取本地文件…', false);
-    reader.addEventListener('load', () => {
-      const textarea = $(`#import-${type}`);
-      if (textarea) textarea.value = typeof reader.result === 'string' ? reader.result : '';
-      setImportFileState(type, `已读取本地文件：${file.name}`, true);
-      updateImportSubmit();
-    });
-    reader.addEventListener('error', () => {
-      setImportFileState(type, '文件读取失败，请改用粘贴内容。', false);
-      toast('本地文件读取失败', 'error');
-    });
-    reader.readAsText(file);
+    $('#import-submit').disabled = !hasInput || importFiles.isReading() || Boolean(sizeError) || state.importing;
   }
 
   function parseImportValue(type) {
@@ -1496,7 +1490,8 @@ import { createIssueWorkspace } from './issues.js';
 
   async function submitImport(event) {
     event.preventDefault();
-    if (state.importing) return;
+    if (state.importing || importFiles.isReading()) return;
+    const revision = state.importRevision;
     const sent = parseImportValue('sent');
     const failed = parseImportValue('failed');
     const errorMessage = sent.error || failed.error;
@@ -1523,7 +1518,7 @@ import { createIssueWorkspace } from './issues.js';
     $('#import-error').hidden = true;
     try {
       const result = await apiPost('/api/import', { sent: sent.value, failed: failed.value });
-      renderImportResult(result);
+      if (revision === state.importRevision) renderImportResult(result);
       toast('旧推送记录已导入');
       announce('旧推送记录已导入');
       await Promise.allSettled([loadStatusOnly(), loadEvents(state.eventStatus)]);
@@ -1534,8 +1529,10 @@ import { createIssueWorkspace } from './issues.js';
         return;
       }
       const message = redact(readErrorMessage(error.data, error.message || '导入失败'));
-      text($('#import-error'), message);
-      $('#import-error').hidden = false;
+      if (revision === state.importRevision) {
+        text($('#import-error'), message);
+        $('#import-error').hidden = false;
+      }
       toast(message, 'error');
     } finally {
       state.importing = false;
@@ -1596,24 +1593,11 @@ import { createIssueWorkspace } from './issues.js';
     on('#discard-settings', 'click', resetSettingsForm);
     on('#test-connection', 'click', testConnection);
     on('#close-import', 'click', closeImportDialog);
+    on('#import-dialog', 'close', (event) => {
+      // Esc 会触发原生关闭。忽略重开后才到达的上一次 close 事件。
+      if (!event.currentTarget.open) resetImportDialog();
+    });
     on('#import-form', 'submit', submitImport);
-    on('#import-sent', 'input', updateImportSubmit);
-    on('#import-failed', 'input', updateImportSubmit);
-    $$('[data-import-file]').forEach((input) => {
-      input.addEventListener('change', () => readImportFile(input.dataset.importFile, input.files && input.files[0]));
-    });
-    $$('[data-clear-import]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const type = button.dataset.clearImport;
-        const textarea = $(`#import-${type}`);
-        const file = $(`#import-${type}-file`);
-        if (textarea) textarea.value = '';
-        if (file) file.value = '';
-        state.importFiles[type] = null;
-        setImportFileState(type, '可粘贴或选择文件，每份最多 512 KiB，总请求小于 2 MiB。', false);
-        updateImportSubmit();
-      });
-    });
     $$('[data-theme-choice]').forEach((button) => {
       button.addEventListener('click', () => applyTheme(button.dataset.themeChoice));
     });

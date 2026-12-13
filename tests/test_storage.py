@@ -165,6 +165,29 @@ class StorageTests(unittest.TestCase):
         self.assertIsNone(self.store.snapshot("owner", 1))
         self.assertEqual(len(self.store.queue("owner", self.target, 5)), 1)
 
+    def test_counts_only_active_repos_without_loading_payloads(self):
+        self.store.discover("other", [{"id": 1, "full_name": "other/demo"}])
+        self.store.discover("owner", [{"id": 2, "full_name": "owner/new"}])
+        # 统计只需要 owner 和 active，不必读取或解析仓库详情。
+        with self.store.db:
+            self.store.db.execute("UPDATE repositories SET payload='invalid'")
+        self.assertEqual(self.store.counts("owner")["repositories"], 1)
+        self.assertEqual(self.store.counts("other")["repositories"], 1)
+        self.assertEqual(self.store.counts("missing")["repositories"], 0)
+
+    def test_expired_poll_cannot_renew_or_claim_queued_events(self):
+        self.store.record(
+            "owner", self.target, self.repo, Observation({}, [self.event()])
+        )
+        event_id = self.store.queue("owner", self.target, 1)[0]["id"]
+        self.assertTrue(self.store.acquire("old", ttl=0))
+        with self.assertRaisesRegex(RuntimeError, "轮询锁"):
+            self.store.renew("old", 180)
+        with self.assertRaisesRegex(RuntimeError, "轮询锁"):
+            self.store.mark_sending(event_id)
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertEqual(self.store.queue("owner", self.target, 1)[0]["attempts"], 0)
+
     def test_cross_instance_lease(self):
         other = Store(self.path)
         try:

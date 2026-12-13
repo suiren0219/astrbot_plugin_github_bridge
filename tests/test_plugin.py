@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
+from github_bridge.service import BridgeService
 from github_bridge.settings import Settings, SettingsStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,6 +173,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         for event in (
             Event("gh panel", admin=False),
             Event("gh bug demo-app | 标题 | 内容", private=False),
+            Event("gh issue demo-app#12", private=False),
+            Event("gh reply demo-app#12 | 评论", private=False),
         ):
             self.assertEqual(await self.command(event), [])
             self.assertTrue(event.stopped)
@@ -241,3 +244,128 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("先检查仓库", result[0])
         self.assertNotIn(code, self.plugin.drafts.items)
         self.assertEqual(self.service.create_issue.await_count, 1)
+
+    def wire_issue_commands(self):
+        # 解析引用是纯函数，直接使用真实实现；网络操作用假方法替代。
+        self.service.parse_issue_ref = lambda text: BridgeService.parse_issue_ref(
+            self.service, text
+        )
+        self.service.view_issue = AsyncMock(
+            return_value={
+                "number": 12,
+                "title": "导入失败",
+                "body": "正文",
+                "state": "open",
+                "author": "someone",
+                "labels": [{"name": "bug", "color": "d73a4a"}],
+                "comments": 0,
+                "html_url": "https://github.com/test-owner/demo-app/issues/12",
+            }
+        )
+        self.service.create_comment = AsyncMock(
+            return_value={
+                "html_url": "https://github.com/test-owner/demo-app/issues/12#issuecomment-1"
+            }
+        )
+
+    async def test_issue_is_viewed_and_reply_needs_confirmation(self):
+        self.wire_issue_commands()
+        replies = await self.command(Event("gh issue demo-app#12"))
+        self.assertIn("[open] 导入失败", replies[0])
+        self.assertIn("标签：bug", replies[0])
+        self.service.view_issue.assert_awaited_once_with("test-owner/demo-app", 12)
+        replies = await self.command(
+            Event("gh reply github.com/test-owner/demo-app/issues/12 | 已补充复现信息")
+        )
+        self.assertIn("评论草稿 · test-owner/demo-app#12 导入失败", replies[0])
+        self.assertIn("已补充复现信息", replies[0])
+        self.assertIn("尚未向 GitHub 发送", replies[0])
+        self.service.create_comment.assert_not_awaited()
+        code = next(iter(self.plugin.drafts.items))
+        self.assertIn("已取消", (await self.command(Event(f"gh cancel {code}")))[0])
+        self.service.create_comment.assert_not_awaited()
+        await self.command(Event("gh reply demo-app#12 | 已补充复现信息"))
+        code = next(iter(self.plugin.drafts.items))
+        result = await self.command(Event(f"gh confirm {code}"))
+        self.assertIn("评论已发布", result[0])
+        self.service.create_comment.assert_awaited_once_with(
+            "test-owner/demo-app", 12, "已补充复现信息"
+        )
+        for text, expected in (
+            ("gh issue", "Issue 链接"),
+            ("gh issue demo-app#1a", "Issue 链接"),
+            ("gh reply demo-app#12", "格式"),
+            ("gh reply demo-app#12 |   ", "格式"),
+        ):
+            with self.subTest(text=text):
+                self.assertIn(expected, (await self.command(Event(text)))[0])
+        self.service.view_issue = AsyncMock(
+            side_effect=ValueError("该编号是 Pull Request，当前工作台仅处理 Issue")
+        )
+        self.assertIn(
+            "Pull Request", (await self.command(Event("gh issue demo-app#12")))[0]
+        )
+
+    async def test_failed_comment_write_is_not_replayed(self):
+        self.wire_issue_commands()
+        await self.command(Event("gh reply demo-app#12 | 已补充复现信息"))
+        code = next(iter(self.plugin.drafts.items))
+        self.service.create_comment.side_effect = TimeoutError()
+        result = await self.command(Event(f"gh confirm {code}"))
+        self.assertIn("核对评论是否已发布", result[0])
+        self.assertNotIn(code, self.plugin.drafts.items)
+        self.assertEqual(self.service.create_comment.await_count, 1)
+
+    async def test_template_draft_keeps_rendered_title_and_lists_missing_fields(self):
+        self.service.templates = AsyncMock(
+            return_value=[
+                {"file": "bug.yml", "name": "Bug report", "error": ""},
+                {
+                    "file": "old.md",
+                    "name": "old.md",
+                    "error": "模板使用了暂不支持的 YAML 语法",
+                },
+            ]
+        )
+        self.service.resolve_template = AsyncMock(return_value="bug.yml")
+        self.service.render_template = AsyncMock(
+            return_value={
+                "title": "[Bug]: 登录失败",
+                "body": "### 描述\n\n（待填写）",
+                "missing": ["描述"],
+            }
+        )
+        replies = await self.command(Event("gh templates demo-app"))
+        self.assertIn("· Bug report（bug.yml）", replies[0])
+        self.assertIn("暂不可用", replies[0])
+        replies = await self.command(
+            Event("gh new demo-app bug | 登录失败 | 登录后白屏")
+        )
+        self.assertIn("Issue 草稿 · 模板 bug.yml", replies[0])
+        self.assertIn("标题：[Bug]: 登录失败", replies[0])
+        self.assertIn("仍需补充的必填项：描述", replies[0])
+        self.service.resolve_template.assert_awaited_once_with(
+            "test-owner/demo-app", "bug"
+        )
+        self.service.render_template.assert_awaited_once_with(
+            "test-owner/demo-app", "bug.yml", "登录失败", "登录后白屏"
+        )
+        self.service.create_issue.assert_not_awaited()
+        code = next(iter(self.plugin.drafts.items))
+        result = await self.command(Event(f"gh confirm {code}"))
+        self.assertIn("Issue 已创建", result[0])
+        self.service.create_issue.assert_awaited_once_with(
+            "test-owner/demo-app", "[Bug]: 登录失败", "### 描述\n\n（待填写）"
+        )
+        self.service.templates.return_value = []
+        self.assertIn(
+            "未配置模板", (await self.command(Event("gh templates demo-app")))[0]
+        )
+        for text, expected in (
+            ("gh new demo-app bug | 标题", "格式"),
+            ("gh new demo-app | 标题 | 说明", "请填写 仓库 模板"),
+            ("gh templates", "格式"),
+        ):
+            with self.subTest(text=text):
+                self.assertIn(expected, (await self.command(Event(text)))[0])
+        self.assertEqual(self.service.render_template.await_count, 1)
