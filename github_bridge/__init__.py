@@ -1,3 +1,3 @@
 """AstrBot GitHub Bridge 的监控与管理服务。"""
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

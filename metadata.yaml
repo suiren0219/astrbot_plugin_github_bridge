@@ -1,6 +1,6 @@
 name: astrbot_plugin_github_bridge
 display_name: GitHub Bridge
-version: 1.2.0
+version: 1.3.0
 author: 穗稔
 desc: GitHub 动态监控与 AI 私聊摘要，附中文 Issue 工作台，可在 AstrBot 后台创建、评论、关闭和重开问题；保留 KSU 风格管理页及 QQ 草稿确认。
 short_desc: 中文 Issue 工作台与 GitHub 动态推送
