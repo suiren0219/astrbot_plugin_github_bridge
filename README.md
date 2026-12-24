@@ -2,7 +2,7 @@
 
 自动发现本人 GitHub 仓库，把 Commit、Release、PR、Issue 和仓库变化汇总到管理员私聊。可按仓库细化监控范围（事件类型、指定分支、标签、预发布），提醒 CI 构建失败与恢复、PR 评论和评审，把琐碎动态攒成每日日报；附 SukiSU-Ultra / KSU 风格中文工作台，可在 AstrBot 后台查看、创建、评论和关闭/重开 Issue，支持按仓库 Issue 模板生成草稿，也支持 QQ 私聊查看 Issue、按模板建草稿和回复。
 
-支持 AstrBot **4.29.4+**、Python **3.10+**。前端为随包附带的 HTML/CSS/JS，部署无需 Node、npm 或外部 CDN；管理页是 **AstrBot Dashboard 原生插件视图**，不开放独立端口，不需要单独口令，沿用 Dashboard 登录态。版本变更见 [更新日志](CHANGELOG.md)。
+当前版本 **`v1.3.0`** · 支持 AstrBot **4.29.4+**、Python **3.10+**。前端为随包附带的 HTML/CSS/JS，部署无需 Node、npm 或外部 CDN；管理页是 **AstrBot Dashboard 原生插件视图**，不开放独立端口，不需要单独口令，沿用 Dashboard 登录态。版本变更见 [更新日志](CHANGELOG.md)。
 
 ## 覆盖范围
 
@@ -28,7 +28,7 @@
 | 状态 / 配置 / 日志 | `/gh status`、`/gh config`、`/gh logs`，仅输出本插件脱敏信息 |
 | KSU UI | 绿色实底状态卡、扁平分组、玻璃悬浮导航；浅色/深色/系统/AMOLED；手机与桌面布局 |
 
-原需求文档的 R1–R8 已通过现有 MCP 完成。本插件补齐 R9，并提供独立的 issue 反馈入口；不修改 `mcp_server.json`，不替换现有 `astrbot-mcp` / `github-mcp`。插件使用自身异步轮询，不再额外配置宿主 cron 或 AstrBot Open API Key。
+本插件专注 GitHub 动态监控、私聊推送与独立的 Issue 反馈/工作台入口，不修改 `mcp_server.json`，也不替换现有 `astrbot-mcp` / `github-mcp`。插件使用自身异步轮询，无需额外配置宿主 cron 或 AstrBot Open API Key。
 
 ## 安装与首次配置
 
@@ -39,7 +39,12 @@
 5. 点击“测试连接”，确认账号与仓库可见范围；然后启用监控。默认每 120 秒检查一次，每轮最多发送 5 条，剩余通知保留在队列中。
 6. 首轮只建立基线。新仓库或重新启用的事件类型也会静音建基线。后续新增事件才推送；已明确导入的旧失败项会正常重试。
 
-Token 不预置；首次安装监控默认暂停。`monitor_enabled=false` 会在每次插件加载时将持久监控状态设为暂停；当前运行期间仍可通过管理页或 `/gh resume` 手动开启。`monitor_enabled=true` 则保留管理页最后保存的启用状态。检查进行中会拒绝同时改配置，请稍后重试。
+Token 不预置；首次安装监控默认暂停。AstrBot 原生插件配置项仅包含 `monitor_enabled`（默认 `true`）：
+
+- `monitor_enabled=false`：每次插件加载时将持久监控状态设为暂停；当前运行期间仍可通过管理页或 `/gh resume` 手动开启。
+- `monitor_enabled=true`：保留管理页最后保存的启用状态。
+
+其余监控参数（如轮询周期 `60–86400` 秒、每轮上限 `1–20` 条、分页上限 `1–100` 页、请求超时 `5–120` 秒、AI 总结超时 `3–60` 秒、日报时刻与仓库规则等）均在 Dashboard 管理页配置并持久化到 `settings.json`。检查进行中会拒绝同时改配置，请稍后重试。
 
 ### 后台中文问题工作台
 
@@ -55,7 +60,7 @@ Token 不预置；首次安装监控默认暂停。`monitor_enabled=false` 会�
 - 每页查询最多 30 个 GitHub 条目并过滤 PR；仅搜索当前页。详情最多预览前 500 条评论（受 `max_pages` 限制），评论正文总量上限为 512 KiB；超限时保留完整评论并明确提示，提供 GitHub 原始讨论链接。
 - 预览绑定当前 Dashboard 用户，10 分钟失效；确认一次即消费，重复点击、并发确认和网络失败都不会自动重放写请求。确认前后若 Token、账号或允许列表变化，预览失效。
 - 预览会隐藏常见凭据，请核对展示出的实际标题和正文；确认后提交的就是该预览内容。失败提示可能表示响应未到达，请先到 GitHub 检查结果，再重新操作。
-- 本轮提供简化的中文 Issue 工作流，不含代码编辑、仓库设置、分支、Pull Request 合并或 Git 客户端操作。受限 iframe 可能无法打开新窗口，可展开“复制链接”在浏览器访问。
+- 当前版本提供简化的中文 Issue 工作流，不含代码编辑、仓库设置、分支、Pull Request 合并或 Git 客户端操作。受限 iframe 可能无法打开新窗口，可展开“复制链接”在浏览器访问。
 
 ### 按仓库规则、构建与评审、日报
 
@@ -152,28 +157,27 @@ https://github.com/owner/repo/pull/8
 
 ## QQ 命令
 
-只有 **AstrBot 管理员私聊**可以使用；群聊和普通用户调用不会得到本插件回复。命令前缀跟随 AstrBot 的 `wake_prefix`，下面以 `/` 为例。
+只有 **AstrBot 管理员私聊**可以使用；群聊和普通用户调用不会得到本插件回复。命令前缀跟随 AstrBot 的 `wake_prefix`（下面以 `/` 为例），也支持别名 `/github桥`。
 
-```text
-/gh help
-/gh status
-/gh panel
-/gh check
-/gh pause
-/gh resume
-/gh retry
-/gh config
-/gh logs
-/gh baseline 仓库 确认
-/gh issue 链接或 仓库#编号
-/gh templates 仓库
-/gh new 仓库 模板 | 标题 | 补充说明
-/gh reply 链接或 仓库#编号 | 评论内容
-/gh bug repo-name | 标题 | 正文
-/gh fromgroup 群号 仓库 | 标题 | 补充说明
-/gh confirm 草稿码
-/gh cancel 草稿码
-```
+| 命令 | 说明 |
+| --- | --- |
+| `/gh help`（或 `/gh 帮助`） | 查看命令帮助 |
+| `/gh status` | 查看监控状态、仓库数、待推/日报待发队列及最近错误 |
+| `/gh panel` | 查看 Dashboard 插件视图管理页入口说明 |
+| `/gh check` | 立即触发一轮检查（需已启用监控） |
+| `/gh pause` / `/gh resume` | 暂停或恢复监控 |
+| `/gh retry` | 将失败通知重新排队等待发送 |
+| `/gh config` | 查看本插件脱敏后的当前配置 |
+| `/gh logs` | 查看最近 5 条失败记录与本轮检查错误 |
+| `/gh baseline <仓库> 确认` | 暂停监控后重建单仓库基线（跳过未抓取历史，保留已入队通知） |
+| `/gh issue <链接或 仓库#编号>` | 只读查看本人仓库的 Issue 摘要 |
+| `/gh templates <仓库>` | 列出该仓库 `.github/ISSUE_TEMPLATE` 中的可用模板 |
+| `/gh new <仓库> <模板> \| <标题> \| <补充说明>` | 按模板生成 Issue 草稿（需确认后才发布） |
+| `/gh bug <仓库> \| <标题> \| <正文>` | 创建 Issue 草稿（需确认后才发布） |
+| `/gh reply <链接或 仓库#编号> \| <评论内容>` | 生成 Issue 评论草稿（需确认后才发布） |
+| `/gh fromgroup <群号> <仓库> \| <标题> \| <补充说明>` | 提取指定群最近 20 条群文本并生成 Issue 草稿 |
+| `/gh confirm <草稿码>` | 确认并向 GitHub 发布对应草稿 |
+| `/gh cancel <草稿码>` | 取消对应草稿 |
 
 - Issue 允许列表默认留空，留空不允许创建 Issue。需要该功能时，显式填写自己的仓库，例如 `repo-name,project-*`；所有条目限定在配置用户名之下，列表不会自动补回。
 - `issue` 接受 `https://github.com/owner/repo/issues/12`、从地址栏复制的 `github.com/owner/repo/issues/12`、`owner/repo#12` 和本人的 `repo#12`，只读查看不要求仓库在允许列表内；PR 编号会被拒绝。正文超过 800 字或带评论时只显示摘要和完整链接。
@@ -196,7 +200,7 @@ https://github.com/owner/repo/pull/8
 
 旧插件可能对部分目标发送成功、部分目标失败，因此已发送记录不能用来丢弃失败项。新插件保留当前管理员私聊的明确失败记录，按 Commit SHA 去重；群目标和第三方仓库被跳过。导入只读 JSON，不读取服务端任意路径，不修改原文件。重复导入不会重复排队。
 
-需求记录中 `pending_forward_notifications.json` 为 0，故此版入口只导入已发送与失败文件。如果实际还有待转发项，可将它作为失败 JSON 导入（相同的 `repo_info/new_commits/targets` 结构），仅当前管理员私聊会被保留。旧 `repo_issues_state.json` 不导入，新机制直接静音建立新基线。
+当前迁移入口默认导入已发送（`sent_notifications.json`）与失败（`failed_notifications.json`）两份文件。如果旧部署中仍有 `pending_forward_notifications.json` 的待转发项，可将其作为失败 JSON 导入（相同的 `repo_info/new_commits/targets` 结构），仅当前管理员私聊会被保留。旧 `repo_issues_state.json` 不导入，新机制直接静音建立新基线。
 
 ## 运行与边界
 
@@ -241,6 +245,6 @@ python tools/preview.py --port 8766
 
 ## 许可
 
-AGPL-3.0-or-later，详见 LICENSE。界面参考 [SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra) 的状态卡、徽章和悬浮导航设计重新实现，未复制上游 Compose / Miuix 源码。旧监控迁移格式参考 [Shell GitHub 监控插件](https://github.com/1592363624/astrbot_plugin_github_monitor_shell) 的公开数据结构，未移植其实现代码。
+AGPL-3.0-or-later，详见 [LICENSE](LICENSE)。界面参考 [SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra) 的状态卡、徽章和悬浮导航设计重新实现，未复制上游 Compose / Miuix 源码。旧监控迁移格式参考 [Shell GitHub 监控插件](https://github.com/1592363624/astrbot_plugin_github_monitor_shell) 的公开数据结构，未移植其实现代码。
 
 开发接口依据 [AstrBot 插件开发指南](https://docs.astrbot.app/dev/star/plugin-new.html)、[插件配置](https://docs.astrbot.app/dev/star/guides/plugin-config.html)、[插件可视化视图](https://docs.astrbot.app/dev/star/guides/plugin-pages.html) 和 [插件发布](https://docs.astrbot.app/dev/star/plugin-publish.html)，并用 `v4.29.4` 源码核对 API 签名。
